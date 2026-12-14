@@ -314,6 +314,15 @@ fn validate_history(items: &mut [Value], config: &Config) -> Result<bool> {
             return Err(Failure::invalid());
         }
         match kind.as_str() {
+            "additional_tools" if item["role"] == "developer" => {
+                let tools = item
+                    .get_mut("tools")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(Failure::invalid)?;
+                for tool in tools {
+                    validate_tool(tool, config, true)?;
+                }
+            }
             "message" => {
                 let role = item["role"].as_str().ok_or_else(Failure::invalid)?;
                 if !matches!(role, "developer" | "system" | "user" | "assistant") {
