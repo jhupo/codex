@@ -1,11 +1,13 @@
 """Exercise the fork CLI and the relay with a deterministic Responses endpoint."""
 
 import argparse
+import base64
 import contextlib
 import http.server
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -15,22 +17,61 @@ import urllib.request
 
 MODEL = "gpt-5.4"
 ACCESS = "relay-synthetic-access"
-PROJECT = "project-synthetic-test"
+OAUTH = "synthetic-oauth-token"
+ACCOUNT = "synthetic-account"
+UPSTREAM = '/backend-api/codex/responses'
 
 
-class Responses(http.server.BaseHTTPRequestHandler):
+def write_login(home, port, token=OAUTH, account=ACCOUNT):
+    claims = {'https://api.openai.com/auth': {'chatgpt_user_id': 'fixture', 'chatgpt_account_id': account}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+    login = {'tokens': {'id_token': f'e30.{payload}.sig', 'access_token': token,
+                        'refresh_token': 'fixture-refresh-' + token, 'account_id': account,
+                        'oauth_provenance': {'issuer': f'http://127.0.0.1:{port}', 'client_id': 'fixture'}},
+             'last_refresh': '2099-01-01T00:00:00Z'}
+    tmp = home / 'auth.new'
+    tmp.write_text(json.dumps(login))
+    tmp.replace(home / 'auth.json')
+
+
+class LocalEndpoint(http.server.BaseHTTPRequestHandler):
+    # Terminate only the synthetic container's fixed HTTPS destination on loopback.
+    def do_CONNECT(self):
+        if self.path != 'chatgpt.com:443':
+            self.send_error(403)
+            return
+        self.send_response_only(200, 'Connection established')
+        self.end_headers()
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as stream:
+            type(self)(stream, self.client_address, self.server)
+        self.close_connection = True
+
+
+def configure_tls(server, root):
+    key = root / 'test.key'
+    cert = root / 'test.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-subj', '/CN=chatgpt.com', '-addext', 'subjectAltName=DNS:chatgpt.com',
+                    '-addext', 'basicConstraints=critical,CA:FALSE', '-keyout', key, '-out', cert],
+                   check=True, stderr=subprocess.PIPE)
+    server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.tls.load_cert_chain(cert, key)
+
+
+
+class Responses(LocalEndpoint):
     def log_message(self, *args):
         pass
 
     def do_POST(self):
-        if self.path != "/v1/responses":
+        if self.path != self.server.expected_path:
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.headers, body))
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("x-codex-turn-state", "synthetic-turn")
+        self.send_header("x-codex-turn-state", f"synthetic-{len(self.server.requests)}")
         self.end_headers()
         step = len(self.server.requests)
         events = [{"type": "response.created", "response": {"id": f"resp_{step}"}}]
@@ -114,7 +155,7 @@ stream_max_retries = 0
     assert len(server.requests) == 7
     outputs = []
     for headers, body in server.requests:
-        assert headers['Authorization'] == 'Bearer ' + (ACCESS if direct else PROJECT)
+        assert headers['Authorization'] == 'Bearer ' + (ACCESS if direct else OAUTH)
         assert body['stream'] and not body['store']
         last = body['input'][-1]
         if last['type'] == 'function_call_output':
@@ -131,7 +172,10 @@ stream_max_retries = 0
         assert turns[0] != turns[-1] and turns == [turns[0]] * 4 + [turns[-1]] * 3
     else:
         assert len({b['prompt_cache_key'] for _, b in server.requests}) == 1
-        assert all('x-codex-turn-state' not in h for h, _ in server.requests)
+        assert all(h['chatgpt-account-id'] == ACCOUNT for h, _ in server.requests)
+        assert all(h['session-id'] == h['thread-id'] == b['prompt_cache_key'] for h, b in server.requests)
+        states = [h['x-codex-turn-state'] for h, _ in server.requests]
+        assert states == [None] + ['synthetic-1'] * 3 + [None] + ['synthetic-5'] * 2, states
         assert all('client_metadata' not in b for _, b in server.requests)
     print('PASS: 2 turns, 5 tool results, 7 requests, local git diff')
 
@@ -149,23 +193,37 @@ def smoke(endpoint, server):
         assert b'response.created' in response.readline()
         server.received.set()
         assert b'response.completed' in response.read()
-    assert server.requests[0][0]['Authorization'] == 'Bearer ' + PROJECT
+    headers, body = server.requests[0]
+    assert headers['Authorization'] == 'Bearer ' + OAUTH
+    assert headers['chatgpt-account-id'] == ACCOUNT and body['instructions'].strip()
+    assert headers['session-id'] == headers['thread-id'] == body['prompt_cache_key']
     print('PASS: readiness, first event barrier, headers, completed')
 
 
 @contextlib.contextmanager
-def container(image, root, port, settings=()):
-    secrets = root / 'secrets'
-    secrets.mkdir(mode=0o755)
-    secrets.chmod(0o755)
-    for name, value in [('access', ACCESS), ('project', PROJECT)]:
-        path = secrets / name
-        path.write_text(value)
-        path.chmod(0o444)
-    cmd = ['docker', 'run', '-d', '--read-only', '--network=host', '-v', f'{secrets}:/keys:ro',
-           '-e', 'RELAY_ACCESS_TOKEN_FILE=/keys/access', '-e', 'UPSTREAM_API_KEY_FILE=/keys/project',
-           '-e', 'LISTEN_ADDR=127.0.0.1:0', '-e', 'ALLOWED_MODELS=' + MODEL,
-           '-e', f'UPSTREAM_BASE_URL=http://127.0.0.1:{port}/v1']
+def container(image, root, server, settings=()):
+    configure_tls(server, root)
+    home = root / 'codex'
+    home.mkdir(mode=0o700)
+    access = root / 'access'
+    access.write_text(ACCESS)
+    port = server.server_port
+    options = ['--read-only', '--network=host', '--user', f'{os.getuid()}:{os.getgid()}',
+               '-v', f'{access}:/access:ro', '-v', f'{home}:/data/codex:rw',
+               '-v', f'{root / "test.pem"}:/test.pem:ro', '-e', 'CODEX_CA_CERTIFICATE=/test.pem',
+               '-e', f'HTTPS_PROXY=http://127.0.0.1:{port}', '-e', 'NO_PROXY=127.0.0.1,localhost',
+               '-e', 'RELAY_ACCESS_TOKEN_FILE=/access', '-e', 'LISTEN_ADDR=127.0.0.1:0',
+               '-e', 'ALLOWED_MODELS=' + MODEL, '-e', 'OPENAI_API_KEY=forbidden-fixture-key',
+               '-e', 'CODEX_API_KEY=forbidden-fixture-key']
+    if not settings and not server.tools:
+        (home / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'forbidden-fixture-key'}))
+        result = subprocess.run(['docker', 'run', '--rm', *options, image], capture_output=True,
+                                text=True, timeout=15)
+        assert result.returncode and 'ChatGPT OAuth login required' in result.stderr, result.stderr
+        assert not server.requests
+        print('PASS: API key alone rejected')
+    write_login(home, port)
+    cmd = ['docker', 'run', '-d', *options]
     for setting in settings:
         cmd.extend(['-e', setting])
     cmd.append(image)
@@ -185,13 +243,13 @@ def container(image, root, port, settings=()):
         subprocess.run(['docker', 'stop', '-t', '8', cid], check=True, stdout=subprocess.DEVNULL)
         logs = subprocess.check_output(['docker', 'logs', cid], stderr=subprocess.STDOUT, text=True)
         subprocess.run(['docker', 'rm', cid], check=True, stdout=subprocess.DEVNULL)
-        assert PROJECT not in logs and ACCESS not in logs
+        assert OAUTH not in logs and ACCESS not in logs
         records = [json.loads(line) for line in logs.splitlines() if line.startswith('{')]
         transfers = [r for r in records if r.get('status') == 200]
         if not completed:
             print(logs[-1200:])
         elif settings:
-            assert sum(r.get('event') == 'key_reloaded' for r in records) == 2
+            assert sum(r.get('event') == 'oauth_refreshed' for r in records) == 2
             assert all(r.get('upstream_attempts', 0) <= 2 for r in records)
         elif len(transfers) > 1:
             assert [r['turn_generation'] for r in transfers] == [1] * 4 + [2] * 3
@@ -213,10 +271,11 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
         root = Path(directory)
         server.tools = bool(args.cli)
+        server.expected_path = UPSTREAM if args.image else '/v1/responses'
         server.requests = []
         server.received = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        target = container(args.image, root, server.server_port) if args.image else contextlib.nullcontext(f'http://127.0.0.1:{server.server_port}')
+        target = container(args.image, root, server) if args.image else contextlib.nullcontext(f'http://127.0.0.1:{server.server_port}')
         with target as endpoint:
             if args.cli:
                 cli_test(args.cli.resolve(), root, endpoint, server, not args.image, args.cli_image)

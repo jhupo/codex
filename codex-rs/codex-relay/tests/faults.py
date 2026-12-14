@@ -1,10 +1,10 @@
-"""Run bounded error, lease, and key rotation checks against the packaged relay."""
+"""Run bounded error, lease, and OAuth refresh checks against the packaged relay."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from http.client import HTTPConnection, IncompleteRead
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
@@ -12,7 +12,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from smoke import ACCESS, MODEL, PROJECT, container
+from smoke import ACCESS, ACCOUNT, MODEL, OAUTH, UPSTREAM, LocalEndpoint, container, write_login
 
 
 END = b'data: {"type":"response.completed","response":{"id":"resp_test"}}\r\n\r\n'
@@ -24,41 +24,38 @@ class Fixture(ThreadingHTTPServer):
 
     def __init__(self, root):
         super().__init__(('127.0.0.1', 0), Faults)
-        self.key_file = root / 'secrets' / 'project'
+        self.home = root / 'codex'
         self.seen = []
-        self.barrier = threading.Barrier(32, action=lambda: self.rotate('second'), timeout=10)
+        self.barrier = threading.Barrier(32, timeout=10)
         self.paused = threading.Event()
         self.release = threading.Event()
         self.cancelled = threading.Event()
-        self.probes = 0
-
-    def rotate(self, name):
-        tmp = self.key_file.with_suffix('.new')
-        tmp.write_text(name)
-        tmp.chmod(0o444)
-        tmp.replace(self.key_file)
+        self.refreshes = []
 
 
-class Faults(BaseHTTPRequestHandler):
+class Faults(LocalEndpoint):
     def log_message(self, *args):
         pass
 
-    def do_GET(self):
-        self.server.probes += 1
-        ok = self.path == '/v1/models' and self.headers['Authorization'] == 'Bearer recovered'
-        self.send_response(200 if ok else 401)
-        self.end_headers()
-
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path == '/oauth/token':
+            self.server.refreshes.append(body['refresh_token'])
+            replacement = {OAUTH: 'second', 'second': 'third'}.get(body['refresh_token'].removeprefix('fixture-refresh-'))
+            self.send_response(200 if replacement else 400)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            reply = {'access_token': replacement, 'refresh_token': 'fixture-refresh-' + replacement} if replacement else {'error': 'invalid_grant'}
+            self.wfile.write(json.dumps(reply).encode())
+            return
+        assert self.path == UPSTREAM and self.headers['chatgpt-account-id'] == ACCOUNT
         auth = self.headers['Authorization']
         self.server.seen.append((auth, body))
         mode = body['input'][-1].get('content')
-        if mode == 'rotate' and auth == 'Bearer ' + PROJECT:
+        if mode == 'rotate' and auth == 'Bearer ' + OAUTH:
             self.server.barrier.wait()
             self.send_response(401)
         elif mode == 'invalid':
-            self.server.rotate('third')
             self.send_response(401)
             self.send_header('Retry-After', '2')
         elif mode == 'unavailable-upstream':
@@ -147,7 +144,7 @@ def check(endpoint, server):
           {'type': 'reasoning', 'encrypted_content': 'blocked-word', 'summary': []},
           {'role': 'user', 'content': '/fixture/home/a'}], extra={'stream': False, 'store': True})
     data = server.seen[-1][1]
-    assert data['stream'] and not data['store'] and 'instructions' not in data
+    assert data['stream'] and not data['store'] and data['instructions'] == 'Follow the supplied instructions.'
     assert data['input'][1]['encrypted_content'] == 'blocked-word'
     assert data['input'][-1]['content'] == '<home>/a'
     print('PASS: access, encoding, size, policy, instructions, opaque content, tool history')
@@ -188,6 +185,7 @@ def check(endpoint, server):
         start = len(server.seen)
         list(pool.map(lambda i: send('rotate', key=f'rotate-{i}'), range(32)))
         calls = server.seen[start:]
+        assert server.refreshes == ['fixture-refresh-' + OAUTH]
         assert len(calls) == 64
         assert sum(h == 'Bearer second' for h, _ in calls) == 32
         assert len({body['prompt_cache_key'] for _, body in calls}) == 32
@@ -198,19 +196,18 @@ def check(endpoint, server):
     count = len(server.seen)
     send('unavailable', key='unavailable', status=503)
     assert len(server.seen) == count
-    server.rotate('recovered')
-    for _ in range(40):
-        if ready() == 200:
-            break
-        time.sleep(.1)
-    assert ready() == 200 and server.probes == 1
+    write_login(server.home, server.server_port, 'recovered', account='other')
+    assert ready() == 503
+    write_login(server.home, server.server_port, 'recovered')
+    assert ready() == 200
     send('recovered', key='recovered')
     assert server.seen[-1][0] == 'Bearer recovered'
     before = len(server.seen)
     send('unchanged', key='unchanged', status=502)
     send('unchanged', key='unchanged', status=503)
     assert len(server.seen) == before + 1 and ready() == 503
-    print('PASS: second 401, unhealthy readiness, changed-key probe and recovery')
+    assert server.refreshes == ['fixture-refresh-' + OAUTH, 'fixture-refresh-second', 'fixture-refresh-recovered']
+    print('PASS: second 401, unhealthy readiness, account pinning, re-login and failed refresh')
 
 
 if __name__ == '__main__':
@@ -222,6 +219,6 @@ if __name__ == '__main__':
                 'BLOCKED_TERMS=blocked-word', 'REDACT_PATH_PREFIXES=/fixture/home']
     with tempfile.TemporaryDirectory() as directory, Fixture(Path(directory)) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        with container(args.image, Path(directory), server.server_port, settings) as endpoint:
+        with container(args.image, Path(directory), server, settings) as endpoint:
             check(endpoint, server)
         server.shutdown()

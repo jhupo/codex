@@ -9,6 +9,9 @@ on:
       - codex-rs/rust-toolchain.toml
       - codex-rs/codex-api/**
       - codex-rs/codex-client/**
+      - codex-rs/login/**
+      - codex-rs/model-provider/**
+      - codex-rs/model-provider-info/**
       - codex-rs/http-client/**
       - codex-rs/protocol/**
       - codex-rs/utils/rustls-provider/**
