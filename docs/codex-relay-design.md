@@ -1,21 +1,21 @@
 # codex-relay 单容器设计与验收方案
 
-版本 1.2 · 2026-12-14 · 代码基线 `feat/codex-relay@42e7c8e` · 已核对源码归属，Relay 业务待实现与验收
+版本 1.3 · 2026-12-14 · 实现基线 `feat/codex-relay@2be0aef92c` · 服务器 Fork CLI 与模拟上游联调通过，项目 API 推理待验收
 
 ## 1. 交付目标与现状
 
-让 Windows 原版 Codex CLI 通过一个 Rust 容器访问正式授权的 Responses API。Windows 负责读取工作区、请求审批、执行工具和回传结果。Relay 只处理 HTTP 请求、流式响应和会话关联。第一版采用单实例、单上游项目、HTTP SSE，暂缓 `codex-router`、多账户调度和 WebSocket。
+单个 Rust 容器通过 HTTP SSE 提供 `POST /v1/responses`。客户端负责读取工作区、审批、执行工具和回传结果。当前验收使用服务器上由本 Fork 的 `479da04f3d` 编译的 `~/codex-build/bin/codex`（`codex-cli 0.0.0`），Relay 在独立的非 root 容器中运行。两者只通过 HTTP 通信。多账户调度、`codex-router` 和 WebSocket 留待后续评估。
 
-先用模拟服务确认 Windows 原版 CLI 发出的请求，再验证首个 SSE 事件能否在上游结束前到达 Windows。现有 `stream_raw` 已通过模拟传输测试。当前镜像执行空 `main()` 后退出，尚无可调用的 HTTP 服务。
-
-| 能力 | 基线证据 | 下一项验收 |
+| 能力 | 服务器实测 | 范围 |
 |---|---|---|
-| 独立构建与发布 | 已验证分支推送、缓存恢复、GHCR 双标签、服务器拉取和空壳退出 | 实际镜像启动后通过就绪检查与流式探针 |
-| 原始流 | `codex-api` 的 `clients` 测试在服务器通过 13 项，含一次失败后保留 SSE 字节的回归测试 | 延迟分块、首字节、断连取消、实际 API 请求 |
-| 原生 CLI 登录 | 历史验证只覆盖 CLI 登录状态 | Relay 独立验证项目 API 权限和模型访问 |
-| Relay 业务 | `codex-relay` 仅有入口，测试数为 0 | 第 9 节列出 M0 至 M6 的验收条件，均待执行 |
+| CLI 与工具 | 2 轮、7 个请求、5 次工具结果，`sample.txt` 从 `value=1` 改到 `2` 再改到 `3`，核对 `git diff` | 模拟上游返回预设的工具调用，Fork CLI 实际执行。因服务器限制嵌套用户命名空间，测试通过独立只读容器隔离 CLI |
+| SSE 与会话 | 首事件屏障、断开取消、延迟 EOF、相同会话两轮、过期、迟到请求、并行工具历史 | 只使用公开 API 的完整历史和内部缓存键。可选状态头只记录存在性并从下游响应过滤 |
+| 认证与错误 | 32 个独立会话并发收到 401，重载一次，32 次重试。另测 429、持续 401 和恢复探针 | 测试使用临时合成密钥。真实上游推理、实际缓存用量和长时间负载仍待验证 |
+| 回归 | `codex-api` 客户端 13 项、Relay 单测 4 项、Clippy、格式检查通过 | 复现步骤见第 8、9 节 |
 
-本文选用服务端专用的项目 API 凭证。Windows 持有独立的 Relay 访问凭证。个人 ChatGPT 登录文件留在原生 CLI 环境，容器只读取专用密钥文件。`CODEX_HOME` 目前仅出现在镜像环境变量中，建议接入服务时移除该默认值。此方案的 401 恢复针对项目密钥轮换，认证模型与个人 OAuth 刷新有区别。
+GitHub Actions 运行 `49231378401` 已通过。服务器拉取对应的 GHCR 镜像后复测两轮工具调用，摘要和复现命令见第 8 节。
+
+容器使用专用项目 API 密钥文件。调用方持有独立的 Relay 访问凭证。每个进程配置一个调用方和一个上游项目。原生 CLI 的个人登录文件由 CLI 自行管理。
 
 ## 2. 源码复用与调用边界
 
@@ -26,17 +26,17 @@
 | 能力 | 源码入口 | 由谁负责 |
 |---|---|---|
 | 登录与 OAuth 恢复 | [浏览器登录](../codex-rs/cli/src/login.rs#L298)、[设备码登录](../codex-rs/cli/src/login.rs#L443)、[状态查询](../codex-rs/cli/src/login.rs#L567)、[AuthManager](../codex-rs/login/src/auth/manager.rs#L2289) | 原生 CLI 管理登录、持久化、刷新互斥与[条件刷新](../codex-rs/login/src/auth/manager.rs#L3577)。Relay 的项目密钥轮换见第 6 节 |
-| 请求与工具循环 | [请求构造](../codex-rs/core/src/client.rs#L1362)、[ToolRouter](../codex-rs/core/src/tools/router.rs#L296)、[ToolOrchestrator](../codex-rs/core/src/tools/orchestrator.rs#L112) | Windows CLI 组装指令和历史，按本地策略审批、执行命令、修改文件并回传工具结果 |
+| 请求与工具循环 | [请求构造](../codex-rs/core/src/client.rs#L1362)、[ToolRouter](../codex-rs/core/src/tools/router.rs#L296)、[ToolOrchestrator](../codex-rs/core/src/tools/orchestrator.rs#L112) | Fork CLI 组装指令和历史，按本地策略审批、执行命令、修改文件并回传工具结果 |
 | 线程、轮次与缓存 | [会话对象](../codex-rs/core/src/client.rs#L882)、[轮次元数据](../codex-rs/core/src/responses_metadata.rs#L457)、[缓存用量解析](../codex-rs/codex-api/src/sse/responses.rs#L136) | CLI 维护当前轮次、历史和缓存键，解析 `cached_tokens`。M0 验证目标版本实际发送的标识 |
 | 客户端配置与请求头 | [Provider 配置](../codex-rs/model-provider-info/src/lib.rs)、[build_session_headers](../codex-rs/codex-api/src/requests/headers.rs#L27) | CLI 支持自定义 Provider。原生助手构造 `session-id` 和 `thread-id`，Relay 按上游契约选择允许的头 |
 | 上游 HTTP 传输 | [ResponsesClient](../codex-rs/codex-api/src/endpoint/responses.rs#L48)、[EndpointSession](../codex-rs/codex-api/src/endpoint/session.rs#L125)、[ReqwestTransport](../codex-rs/http-client/src/transport.rs#L58) | Relay 通过公开客户端复用请求编码、认证、连接池和重试策略。`EndpointSession` 属于库内部调用链 |
-| 认证接口 | [AuthProvider](../codex-rs/codex-api/src/auth.rs#L34)、[BearerAuthProvider](../codex-rs/model-provider/src/lib.rs#L39)、[Provider](../codex-rs/codex-client/src/provider.rs) | 优先复用现有 Bearer 实现。引入 `codex-model-provider` 时核对其 [codex-login 依赖](../codex-rs/model-provider/Cargo.toml#L25) 与构建成本 |
+| 认证接口 | [AuthProvider](../codex-rs/codex-api/src/auth.rs#L34)、[BearerAuthProvider](../codex-rs/model-provider/src/lib.rs#L39)、[Provider](../codex-rs/codex-client/src/provider.rs) | Relay 的 `Snapshot` 实现原生 `AuthProvider`，把版本和请求凭证绑定，避免引入整个 `codex-model-provider` 及其 [codex-login 依赖](../codex-rs/model-provider/Cargo.toml#L25) |
 
-### 2.2 Fork 已添加的能力
+### 2.2 Fork 初始改动（截至 `42e7c8e`）
 
 | 已合入的改动 | 已覆盖的范围 | 还需验证 |
 |---|---|---|
-| `b58f511a5f` 注册 [codex-relay](../codex-rs/codex-relay/Cargo.toml) | Workspace、锁文件和[空入口](../codex-rs/codex-relay/src/main.rs) | 服务启动、路由和退出流程。独立设备登录入口已在 `42e7c8e` 回退 |
+| `b58f511a5f` 注册 [codex-relay](../codex-rs/codex-relay/Cargo.toml) | Workspace、锁文件和[初始入口](../codex-rs/codex-relay/src/main.rs) | 服务启动、路由和退出流程。独立设备登录入口已在 `42e7c8e` 回退 |
 | `b58f511a5f` 新增[独立工作流](../.github/workflows/codex-relay.yml)、[镜像定义](../Dockerfile.relay.ci) 和[构建忽略规则](../.dockerignore) | 空壳编译、缓存和 GHCR 发布 | 第 9 节的共享库回归、最终镜像冒烟和发布条件 |
 | `479da04f3d` 新增 [stream_raw](../codex-rs/codex-api/src/endpoint/responses.rs#L184) 和[回归测试](../codex-rs/codex-api/tests/clients.rs#L598) | 把原生 [StreamResponse](../codex-rs/http-client/src/transport.rs#L31) 在 SSE 解码前返回给调用方，模拟重试后验证原始字节 | 下游首块时序、真实 API、断连取消和多轮工具续传 |
 
@@ -45,15 +45,15 @@
 | 原生实现 | 复用边界 | Relay 要补的部分 |
 |---|---|---|
 | [responses-api-proxy](../codex-rs/responses-api-proxy/src/lib.rs#L234) | 已有精确路由和流式响应，使用 `tiny_http` 和 `reqwest::blocking`。它完整读取请求体，转发大部分请求头 | 对照其路由与长连接行为，用 Axum 实现有大小限制的入站读取、双向头白名单和取消处理 |
-| [ResponsesApiRequest](../codex-rs/codex-api/src/common.rs#L409) 与 [ResponseItem](../codex-rs/protocol/src/models.rs#L1145) | 前者只派生 `Serialize`，后者支持 `Deserialize` | 用 `RelayRequest` 解析外层字段。逐类验证内部消息往返序列化是否无损，规则见第 5.1 节 |
+| [ResponsesApiRequest](../codex-rs/codex-api/src/common.rs#L409) 与 [ResponseItem](../codex-rs/protocol/src/models.rs#L1145) | 前者只派生 `Serialize`，后者支持 `Deserialize` | `RelayRequest` 解析外层字段。内部项通过 JSON 标签逐类校验并保留字段，规则见第 5.1 节 |
 | [原生事件流](../codex-rs/codex-api/src/sse/responses.rs#L41) 与 [sse_stream](../codex-rs/codex-client/src/sse.rs#L12) | 原生路径消费字节，输出类型化事件或 `data:` 文本。`stream_raw` 在该步骤之前返回 | 保留原始字节，旁路观察终止事件。自行处理首块、超时、取消和租约释放，见第 4 节 |
 | [模拟服务](../codex-rs/core/tests/common/responses.rs#L1271)、[连续 SSE 样本](../codex-rs/core/tests/common/responses.rs#L1643) 和[模拟传输](../codex-rs/codex-api/tests/clients.rs#L87) | `core_test_support` [直接依赖 codex-core](../codex-rs/core/tests/common/Cargo.toml#L24)，`RecordingTransport` 位于独立测试文件内 | 优先复用合成事件格式与断言。Relay 的轻量测试补充分块屏障、延迟 EOF、取消和故障计数 |
 
-### 2.4 Relay 待开发模块
+### 2.4 Relay 实现模块
 
-以下为 `codex-rs/codex-relay/src/` 下的目标文件。当前只有空的 `main.rs`。阶段编号对应第 9 节的验收计划。
+以下文件位于 `codex-rs/codex-relay/src/`，入口为 [main.rs](../codex-rs/codex-relay/src/main.rs)。阶段编号对应第 9 节的验收计划。
 
-| 文件 | 需要新增或接入的职责 | 阶段 |
+| 文件 | 当前职责 | 阶段 |
 |---|---|---|
 | `main.rs`、`config.rs` | 启动 Axum，校验配置，初始化共享客户端与并发许可，提供 `/healthz`、`/readyz` 和停机排空 | M1、M6 |
 | `handler.rs`、`error.rs` | 下游认证、体积限制、路由、请求编排、错误映射、健康标记和匿名指标 | M1、M4 |
@@ -63,13 +63,13 @@
 | `session.rs` | 按调用方和线程关联独立 HTTP 请求，管理轮次、重试、过期、冲突与迟到响应 | M3 |
 | `auth_bridge.rs` | 接入项目 API 认证，管理密钥快照、轮换、并发重载、失败冷却和恢复探测 | M1、M4 |
 
-M0 先固定合成协议样本，M5 由 Windows 原版 CLI 验证真实工具闭环。两阶段的交付物是样本和验证记录。M6 还需补充独立工作流的镜像验证步骤。
+M0 和 M5 使用同一个测试脚本，分别让服务器上的 Fork CLI 直连模拟上游和经由 Relay 访问模拟上游。M6 通过独立工作流验证最终镜像。
 
 ### 2.5 目标调用链
 
 ```mermaid
 sequenceDiagram
-    participant W as Windows Codex CLI
+    participant W as Fork Codex CLI
     participant H as Relay handler
     participant S as SessionStore
     participant C as ResponsesClient
@@ -101,11 +101,11 @@ sequenceDiagram
 
 `Provider` 的基地址由部署配置固定，默认 `https://api.openai.com/v1`。现有客户端追加 `/responses`。启动测试断言请求路径恰为 `/v1/responses`。拒绝下游指定上游地址、账户、转发代理或鉴权头。跨域重定向按错误处理。
 
-## 3. M0 原版 CLI 协议采样与 HTTP 契约
+## 3. M0 项目 CLI 协议采样与 HTTP 契约
 
 ### 3.1 采样与放行条件
 
-1. 记录 Windows CLI 版本。在临时 Git 仓库中使用第 8 节的独立 Provider 配置，将地址指向本机模拟服务。使用合成输入、虚构路径和测试凭证。
+1. 记录服务器 Fork CLI 的提交与版本。在临时 Git 仓库中使用第 8 节的独立 Provider 配置，将地址指向本机模拟服务。使用合成输入、虚构路径和测试凭证。
 2. 模拟服务依次返回工具调用和完成事件。让 CLI 回传工具结果，再发送一次相同文本的新提问。另测并行工具、独立线程、历史恢复和压缩。记录方法、路径、编码、字段类型、消息顺序以及各标识是否相等。只保存脱敏后的合成样本。
 3. 对照 [HTTP 请求选项](../codex-rs/core/src/client.rs#L1865)、[会话头](../codex-rs/codex-api/src/requests/headers.rs#L27) 和 [轮次元数据](../codex-rs/core/src/responses_metadata.rs#L457)。检查 `thread-id` 的跨轮稳定性、`turn_id` 的可用性以及工具输出的 `call_id`。在样本里标出缺失字段。
 4. 用样本确定支持的 CLI 版本、路径和输入格式。若必需请求使用额外端点、压缩编码或增量历史，先补齐对应契约与测试，再宣布该版本兼容。M0 的输出是可重放的请求样本及预期状态转换表。
@@ -118,7 +118,7 @@ sequenceDiagram
 | `GET /readyz` | `200` 或 `503` | 检查本地配置、密钥可读性、停机状态和已知失效状态。探针不消耗推理额度 |
 | `POST /v1/responses` | `200 text/event-stream` | 仅接收经过认证的 JSON 请求。其他方法返回 405，未知路径返回 404 |
 
-Windows 通过 `Authorization: Bearer <Relay 访问凭证>` 访问。入口把凭证映射到调用方标识，认证后移除该头。上游认证由 `AuthProvider` 独立生成。健康检查只允许本机或受控探针访问。开发时将容器端口绑定到宿主机回环地址，通过受控隧道访问。其他网络部署使用 TLS。
+CLI 通过 `Authorization: Bearer <Relay 访问凭证>` 访问。入口把凭证映射到调用方标识，认证后移除该头。上游认证由 `AuthProvider` 独立生成。健康检查只允许本机或受控探针访问。开发时将容器端口绑定到宿主机回环地址，通过受控隧道访问。其他网络部署使用 TLS。
 
 将示例中的模型名替换成项目已开通的模型。
 
@@ -132,7 +132,7 @@ Windows 通过 `Authorization: Bearer <Relay 访问凭证>` 访问。入口把�
 }
 ```
 
-**请求头。** `Content-Type` 接受 `application/json` 及其字符集参数。第一版只接收未压缩的请求体。`X-Relay-Session-Key` 为可选的显式会话标识，限制为 1 至 128 个 ASCII 字母、数字、点、短横线或下划线。拒绝重复值。原版 CLI 可使用经 M0 验证的 `thread-id`。两种标识都缺失时按第 5.2 节处理。`X-Request-ID` 由服务端生成。入口按允许列表重新构造上游头。
+**请求头。** `Content-Type` 接受 `application/json` 及其字符集参数。第一版只接收未压缩的请求体。`X-Relay-Session-Key` 为可选的显式会话标识，限制为 1 至 128 个 ASCII 字母、数字、点、短横线或下划线。拒绝重复值。项目 CLI 可使用经 M0 验证的 `thread-id`。两种标识都缺失时按第 5.2 节处理。`X-Request-ID` 由服务端生成。入口按允许列表重新构造上游头。
 
 **响应头。** 成功时校验并保留 `Content-Type` 及有效参数，设置 `Cache-Control: no-store` 和 `X-Request-ID`。部署在反向代理之后时关闭 SSE 缓冲和压缩。仅在约定的错误分支保留合法 `Retry-After`。过滤 `Set-Cookie`、内部状态头、逐跳头以及已失效的长度或编码头。收到 HTML 登录页或非 SSE 的成功响应时，在发送响应头前返回 502。
 
@@ -151,7 +151,7 @@ Windows 通过 `Authorization: Bearer <Relay 访问凭证>` 访问。入口把�
 
 ### 4.2 完成事件与连接结束
 
-[原版 CLI 的 SSE 循环](../codex-rs/codex-api/src/sse/responses.rs#L704) 在收到 `ResponseEvent::Completed` 后退出。上游此时可能仍未关闭连接。会话租约限制同一线程内同时进行的推理请求，全局许可限制活跃传输数。
+[Fork CLI 的 SSE 循环](../codex-rs/codex-api/src/sse/responses.rs#L704) 在收到 `ResponseEvent::Completed` 后退出。上游此时可能仍未关闭连接。会话租约限制同一线程内同时进行的推理请求，全局许可限制活跃传输数。
 
 | 信号 | 会话租约 | 传输与全局许可 |
 |---|---|---|
@@ -166,7 +166,7 @@ Windows 通过 `Authorization: Bearer <Relay 访问凭证>` 访问。入口把�
 
 **可重复实验。** 测试环境中的模拟上游立即发送事件 A，等待 2 秒后发送事件 B，再关闭连接。测试客户端收到 A 后通知模拟服务解除额外屏障。若 A 到达前上游已结束，判为失败。再测试同一 UTF-8 字符跨块、多个事件同块、CRLF、空注释、半截事件和中途取消。用原始字节拼接结果与输入逐字节比较。
 
-Windows 通过已建立的本地转发端口进行开发验证。以下 PowerShell 示例在服务实现后使用，环境变量由本机安全配置提供。测试使用合成文本。
+如需从 Windows 经本地转发端口手工检查，可使用以下 PowerShell 示例，环境变量由本机安全配置提供。测试使用合成文本。
 
 ```powershell
 $body = @{
@@ -185,7 +185,7 @@ $body | curl.exe -sS -N -D - -H "Authorization: Bearer $env:RELAY_ACCESS_TOKEN" 
 
 ### 5.1 M2 字段提取与指令兼容
 
-使用强类型结构 `RelayRequest` 解析外层字段。内部输入项优先复用项目协议类型，遇到协议无法无损表达的可扩展字段时，用带类型标签的封装保留原值。输出由 `UpstreamRequest` 重新序列化。禁止把原始请求整体合并回输出。
+使用强类型结构 `RelayRequest` 解析外层字段，内部输入项按类型标签校验。通过 `EncodedJsonBody` 编码受支持的出站字段。禁止把原始请求整体合并回输出。
 
 | 字段 | 处理规则 |
 |---|---|
@@ -195,9 +195,9 @@ $body | curl.exe -sS -N -D - -H "Authorization: Bearer $env:RELAY_ACCESS_TOKEN" 
 | `tools`、`tool_choice`、`parallel_tool_calls` | 保留允许的本地工具定义与参数模式，核对指定工具是否存在。云端执行型工具超出首版范围 |
 | `reasoning`、`text`、`include` | 按支持的类型和枚举校验。保留兼容的加密推理项 |
 | `store`、`stream`、`prompt_cache_key` | 服务端固定为 `false`、`true` 和内部会话标识。下游无法覆盖 |
-| `service_tier`、`stream_options`、`prompt_cache_options` | 按 Provider 能力和项目策略验证。保留已支持的选项，明确拒绝不支持的非空选项 |
+| `service_tier`、`stream_options`、`prompt_cache_options` | 首版拒绝非空选项并报告字段名 |
 | `client_metadata` | 仅读取经 M0 验证的轮次字段，消费后移除。其余客户端元数据留在本地 |
-| `request_country`、`access_programs` | 识别协议默认值。对显式约束，只有上游能够等价执行时才放行，否则返回 400 |
+| `request_country`、`access_programs` | 首版拒绝显式非空约束并返回 400 |
 | `previous_response_id` | 首版要求完整历史，存在引用时返回 400 |
 | 其他顶层字段 | 只丢弃已确认可忽略的扩展。未知语义返回 `400 unsupported_field`，错误包含字段名 |
 
@@ -205,7 +205,7 @@ $body | curl.exe -sS -N -D - -H "Authorization: Bearer $env:RELAY_ACCESS_TOKEN" 
 
 处理顺序为体积校验、结构校验、文本策略、会话识别、构造上游请求。策略拒绝的请求不创建会话。只扫描明确可读的文本槽位，如消息正文、指令和文本工具输出。使用配置化规则，匹配后返回 `400 policy_rejected` 与规则编号。错误信息省略原文。对受支持推理项的 `encrypted_content` 仅做类型和长度检查，值原样保留。其他对象中同名字段仍按所属类型校验。
 
-路径脱敏仅替换已配置的用户目录前缀，保留相对路径、盘符语义和分隔符。对路径有执行意义的工具参数、调用 ID、代码补丁和 JSON Schema，禁止盲目字符串替换。遇到必须脱敏且无法保证可执行性的内容，返回明确的策略错误。Windows 验收在带空格和中文的目录中使用相对路径，逐次核对读取、补丁和验证命令指向同一文件。
+路径脱敏仅替换已配置的用户目录前缀，保留相对路径、盘符语义和分隔符。对路径有执行意义的工具参数、调用 ID、代码补丁和 JSON Schema，禁止盲目字符串替换。遇到必须脱敏且无法保证可执行性的内容，返回明确的策略错误。跨平台验收在带空格和中文的目录中使用相对路径，逐次核对读取、补丁和验证命令指向同一文件。
 
 ### 5.2 M3 线程与轮次判定
 
@@ -230,19 +230,19 @@ $body | curl.exe -sS -N -D - -H "Authorization: Bearer $env:RELAY_ACCESS_TOKEN" 
 
 历史长度仅用于辅助检查。历史缩短本身不足以证明发生分叉。缺少显式轮次时，完全相同的请求仍有歧义。摘要用于状态关联，无法保证上游只执行一次。
 
-会话 UUID 用作内部 `prompt_cache_key`。可选的 Provider 会话关联按其正式契约启用。若启用内部轮次头，首次返回的有效值只写入当前轮次，后续请求仅在同一轮读取。晚到的旧请求必须核对 UUID、轮次和租约编号。下游响应一律过滤 `x-codex-turn-state`，日志只写 `present`、`captured` 或 `absent`。用模拟上游断言值一致。公开 API 缺少该头时仍能通过完整历史续接。
+会话 UUID 用作内部 `prompt_cache_key`。可选的 Provider 会话关联按其正式契约启用。当前项目 API 模式通过完整历史续接。晚到的旧请求必须核对 UUID、轮次和租约编号。下游响应一律过滤 `x-codex-turn-state`，日志只写 `state_present` 布尔值。
 
 会话表只在查找和更新时短暂持锁。按第 4.2 节释放租约，清理操作可重复执行。重启后客户端用完整历史重建。只清理空闲项，容量耗尽且全部活跃时返回 503。
 
 ## 6. M4 项目密钥轮换与错误恢复
 
-`auth_bridge.rs` 持有项目 API 密钥的只读快照、`AtomicU64` 版本和 `tokio::sync::Mutex<()>`。每个请求绑定一致的密钥与版本快照。运维侧通过受控密钥目录发布新版本。Relay 读取完整文件，验证后原子替换内存快照。挂载整个只读密钥目录，支持宿主机原子替换文件。
+`auth_bridge.rs` 使用带版本号的不可变快照、单许可 `Semaphore` 和短时状态锁。每个请求绑定一致的密钥与版本快照。运维侧通过受控密钥目录发布新版本。Relay 读取完整文件，验证后原子替换内存快照。挂载整个只读密钥目录，支持宿主机原子替换文件。
 
 1. 上游首次返回 401，且响应头尚未下发时，携带请求使用的版本进入互斥区。
 2. 若版本已变化，复用当前快照。否则由首个请求重新加载密钥。内容确实改变且校验通过后才递增版本。
 3. 对文件未变化、读取失败或新密钥无效的情况设置短暂失败冷却，合并同一批失败请求。无新凭证时直接报告不可用。
 4. 释放互斥锁后，最多发起一次认证恢复重试。若再次返回 401，按失败请求的版本标记状态，避免旧请求污染更新后的版本。
-5. 就绪状态失效后由定时重载或运维轮换触发恢复探测。限制为一个探测请求。成功后恢复就绪。
+5. 就绪状态失效后由定时重载或运维轮换触发恢复探测。后台任务对新密钥串行请求 `GET /v1/models`。项目需具备模型列表读取权限，探测成功后恢复就绪。
 
 ### 6.1 各层重试预算
 
@@ -250,7 +250,7 @@ $body | curl.exe -sS -N -D - -H "Authorization: Bearer $env:RELAY_ACCESS_TOKEN" 
 
 | 层级 | 验收配置 | 计数口径 |
 |---|---|---|
-| Windows CLI | 第 8 节将请求重试和流重连都设为 0，另用默认配置进行对照 | 一条用户指令可能引发多次合法工具续传，每个推理步骤单独计数 |
+| 服务器 Fork CLI | 第 8 节将请求重试和流重连都设为 0，另用默认配置进行对照 | 一条用户指令可能引发多次合法工具续传，每个推理步骤单独计数 |
 | Relay | 只有首次 401 且密钥版本更新时才允许再发 1 次。429、超时、权限错误和已提交的流均禁止自动重放 | 每个入站 HTTP 请求最多触发两次推理发送，恢复探针单独计数 |
 | `EndpointSession` | Relay 专用 Provider 的最大重试次数设为 0，禁用 429、5xx 和传输重试 | 模拟上游按实际收到的请求计数 |
 
@@ -275,13 +275,15 @@ $body | curl.exe -sS -N -D - -H "Authorization: Bearer $env:RELAY_ACCESS_TOKEN" 
 
 ## 7. 运行参数与观测
 
-下表为初始建议值，需在 6 vCPU、约 8 GiB 内存的目标机上压测后调整。当前镜像只声明了监听地址和 `CODEX_HOME`。
+下表为初始建议值，需在 6 vCPU、约 8 GiB 内存的目标机上压测后调整。镜像默认监听 `0.0.0.0:9000`，直接运行二进制时默认监听 `127.0.0.1:9000`。
 
 | 配置 | 建议初值 | 说明 |
 |---|---|---|
 | `LISTEN_ADDR` | `0.0.0.0:9000` | 容器内监听地址 |
 | `RELAY_ACCESS_TOKEN_FILE`、`UPSTREAM_API_KEY_FILE` | 必填 | 分别挂载下游访问密钥、上游项目密钥 |
-| `ALLOWED_MODELS` | 必填 | 启动时校验非空 |
+| `ALLOWED_MODELS` | 必填 | 逗号分隔的模型名，启动时校验非空 |
+| `UPSTREAM_BASE_URL` | `https://api.openai.com/v1` | 固定的上游基地址，明文 HTTP 仅允许回环测试地址 |
+| `BLOCKED_TERMS`、`REDACT_PATH_PREFIXES` | 空 | 逗号分隔，按字面量匹配。需要过滤的部署应配置相应规则 |
 | `DEFAULT_INSTRUCTIONS` | 按 Provider 要求配置 | 仅在第 5.1 节规定的缺失场景使用 |
 | `DEV_SESSION_FALLBACK` | `false` | 仅用于缺少稳定键时的一次性联调 |
 | `MAX_SSE_EVENT_BYTES` | `8388608` | 限制单个 SSE 事件的观察缓冲，按最大工具参数和并发数压测 |
@@ -296,9 +298,20 @@ $body | curl.exe -sS -N -D - -H "Authorization: Bearer $env:RELAY_ACCESS_TOKEN" 
 
 部署后观察活跃流数量、首字节耗时分布、流中断率、会话冲突数、上游 429、密钥重载次数及失败数。停机时先取消就绪，再停止接受请求，等待活跃流退出。超时后取消剩余上游请求。
 
-## 8. M5 Windows 原版 CLI 真机验收
+## 8. M5 服务器 Fork CLI 工具验收
 
-使用隔离的 CLI 配置目录和临时 Git 仓库。记录 CLI 版本、模型、镜像摘要、提交 SHA、请求 ID 和测试时间。下列配置为联调样例，使用本机回环转发端口。运行前用实际安装版本核对配置字段。
+以下命令使用服务器的 `~/codex-build/run`。将 `IMAGE` 设置为待验收的本地标签或已拉取的镜像摘要。脚本创建临时仓库和合成密钥，在回环地址上启动模拟服务并在退出时清理测试容器。
+
+```bash
+IMAGE=ghcr.io/jhupo/codex-relay@sha256:478e0157209d5ad22789222e92ad1af06305dda548028452f7f0da79cc928738
+docker pull "$IMAGE"
+~/codex-build/run python3 -B codex-relay/tests/smoke.py --cli ~/codex-build/bin/codex --cli-image ubuntu:24.04
+~/codex-build/run python3 -B codex-relay/tests/smoke.py --image "$IMAGE"
+~/codex-build/run python3 -B codex-relay/tests/faults.py --image "$IMAGE"
+~/codex-build/run python3 -B codex-relay/tests/smoke.py --cli ~/codex-build/bin/codex --cli-image ubuntu:24.04 --image "$IMAGE"
+```
+
+[工具测试](../codex-rs/codex-relay/tests/smoke.py) 仅执行预设的合成任务。`--cli-image` 模式将 CLI 置于独立只读容器，放弃 Linux capabilities，只有临时目录和测试仓库可写。Relay 容器只挂载合成密钥目录。[故障测试](../codex-rs/codex-relay/tests/faults.py) 使用独立模拟服务。下面是手工联调的 Provider 配置示例。
 
 ```toml
 model_provider = "relay"
@@ -314,12 +327,12 @@ request_max_retries = 0
 stream_max_retries = 0
 ```
 
-在 Windows 设置独立的 `RELAY_ACCESS_TOKEN`。正式验收关闭 `DEV_SESSION_FALLBACK`，使用 M0 验证过的原生 `thread-id`。若该版本缺少稳定标识，用每个独立 CLI 会话专属的 `[model_providers.relay.http_headers]` 配置 `X-Relay-Session-Key`，并记录这一兼容要求。多线程场景须逐线程提供唯一键。验收前核对实际版本对这组配置的支持。
+在 CLI 环境设置独立的 `RELAY_ACCESS_TOKEN`。正式验收关闭 `DEV_SESSION_FALLBACK`，使用 M0 验证过的原生 `thread-id`。若该版本缺少稳定标识，用每个独立 CLI 会话专属的 `[model_providers.relay.http_headers]` 配置 `X-Relay-Session-Key`，并记录这一兼容要求。多线程场景须逐线程提供唯一键。验收前核对实际版本对这组配置的支持。
 
 | 场景 | 操作 | 通过条件 |
 |---|---|---|
-| 工具在本地执行 | 在临时仓库创建 `sample.txt`，内容为 `value=1`。要求 CLI 读取、改为 `value=2`、执行 PowerShell 检查并展示 `git diff` | Windows 文件及命令输出符合预期，审批遵循客户端策略。容器只读且没有工作区挂载 |
-| 同轮工具续传 | 连续读取、修改、验证，观察每次请求 | 同一会话关联号和轮次。模拟上游核对内部状态值一致，客户端收到的头中无内部状态 |
+| 工具在本地执行 | 在临时仓库创建 `sample.txt`，内容为 `value=1`。要求 CLI 读取、改为 `value=2`、执行命令检查并展示 `git diff` | CLI 工作区文件及命令输出符合预期，审批遵循客户端策略。容器只读且没有工作区挂载 |
+| 同轮工具续传 | 连续读取、修改、验证，观察每次请求 | 同一会话关联号和轮次。模拟上游核对缓存键一致，客户端收到的头中无内部状态 |
 | 新一轮 | 在同一 CLI 会话要求改为 `value=3` 并复验 | 会话稳定，轮次加一，首次请求无旧状态。迟到的前轮响应无法覆盖本轮 |
 | 历史分叉 | 显式分叉或启动独立线程 | 新 UUID，隔离先前状态 |
 | 历史压缩与恢复 | 触发已支持的压缩或重新打开原线程 | 验证线程关联和轮次，无法证明同轮时清空旧状态 |
@@ -333,12 +346,12 @@ stream_max_retries = 0
 
 | 阶段 | 必测场景 | 放行证据 |
 |---|---|---|
-| M0 | 原版 CLI 合成对话、并行工具、重复提问、恢复与压缩 | 版本、脱敏样本、标识变化和字段兼容表 |
+| M0 | 服务器 Fork CLI 合成对话、并行工具、重复提问、恢复与压缩 | 版本、脱敏样本、标识变化和字段兼容表 |
 | M1 | SSE 屏障、首块预读与回放、空流、非 SSE、超时、慢客户端、项目 API 冒烟 | 首块时序、逐字节比对、提交前 502 或 504、提交后断流和资源回收 |
 | M2 | 指令组合、字段策略、嵌套工具、加密项、敏感词和中文路径 | 合成请求出站断言，指令不重复，工具指向预期文件 |
 | M3 | 多线程、同轮并行工具、延迟 EOF、重复文本、压缩、分叉、过期和旧轮迟到 | 状态转换与租约断言，延迟 EOF 期间续传成功，真正的并发返回 409 |
 | M4 | 32 个独立会话同时收到旧版本 401。测试时调高并发上限并使用屏障。另测密钥未变、二次 401、429、5xx 和断流 | 同批成功轮换只加载一次。按第 6.1 节核对三层次数、冷却行为和错误头 |
-| M5 | Windows 读取、修改、执行命令、多轮验证与缓存观察 | 工作区差异、退出码、匿名时序和客户端版本 |
+| M5 | 服务器 Fork CLI 读取、修改、执行命令、多轮验证与缓存观察 | 工作区差异、退出码、匿名时序和客户端版本 |
 | M6 | 最终镜像启动、模拟 SSE、压力测试、重启、排空和回滚演练 | 镜像摘要、峰值内存、活跃许可回收、恢复就绪和回滚记录 |
 
 **代码同步。** 本地修改并提交 `feat/codex-relay`，推送到 fork。服务器在 `~/codex-build/repo` 执行 `git pull --ff-only`，核对 `git rev-parse HEAD` 与目标提交。构建入口 `~/codex-build/run` 使用该 Git 工作副本和独立的构建缓存。开发验证按改动范围执行下列命令。
@@ -351,19 +364,19 @@ stream_max_retries = 0
 
 ### 独立工作流的发布条件
 
-[当前 workflow](../.github/workflows/codex-relay.yml) 监听 `codex-api` 变更，仅测试 `codex-relay`，打包时直接推送 SHA 和 `latest` 标签。以下是待实施的发布顺序。只修改独立工作流，保留上游工作流文件。纯文档提交无需构建镜像。
+[独立 workflow](../.github/workflows/codex-relay.yml) 监听 Relay、共享客户端和构建配置的变更。每次发布都执行客户端回归、Relay 单元测试和容器测试。纯文档提交无需构建镜像。
 
-1. 对每次相关改动运行 Relay 测试。共享客户端或其依赖变更时额外运行 `cargo test --locked -p codex-api --test clients`，覆盖 [原始流重试回归](../codex-rs/codex-api/tests/clients.rs#L598)。用 `cargo tree -p codex-relay` 核对依赖，补齐传输层和构建脚本的触发路径。
+1. 对每次相关改动运行 Relay 测试。同时运行 `cargo test --locked -p codex-api --test clients`，覆盖 [原始流重试回归](../codex-rs/codex-api/tests/clients.rs#L598)。用 `cargo tree -p codex-relay` 核对依赖，补齐传输层和构建脚本的触发路径。
 2. 编译 release 二进制，构建最终镜像并加载到 Runner。使用合成凭证与模拟上游运行 `/readyz`、延迟分块和断连测试。验证收到了首个事件后再放行第二个事件。
 3. 全部通过后推送已测试的镜像，记录 SHA 标签对应的 digest。确认提交仍为目标分支最新版本后才将同一 digest 标为 `latest`。失败或过期的任务不得推进稳定标签。
 
-**镜像。** [Dockerfile](../Dockerfile.relay.ci) 使用 distroless 非 root 基础镜像。[构建上下文](../.dockerignore) 单独放行 Release 二进制。实际接入依赖后，在最终镜像内验证动态库、glibc、CA 证书、非 root 文件权限和 TLS 连接。通过宿主机探针检查 HTTP 服务。启动容器时使用只读根文件系统，按需配置临时目录和只读密钥目录。
+**镜像。** [Dockerfile](../Dockerfile.relay.ci) 使用与编译机匹配的 Ubuntu 24.04，运行用户为 `65532:65532`。HTTP 客户端通过 rustls 和内置 WebPKI 根证书验证 TLS。[构建上下文](../.dockerignore) 单独放行 Release 二进制。实际接入依赖后，在最终镜像内验证动态库、glibc、CA 证书、非 root 文件权限和 TLS 连接。通过宿主机探针检查 HTTP 服务。启动容器时使用只读根文件系统，按需配置临时目录和只读密钥目录。
 
 **发布与回滚。** 以提交 SHA 标签查找镜像，记录实际 digest。先在临时端口验证 readiness、模拟流和一条授权请求，再切换固定端口。保留上一个通过验收的 digest 和兼容配置。若新版本持续 5xx、流中断或工具闭环失败，先停止新请求，排空后恢复上一个 digest。首次上线失败时停止服务并保留脱敏证据。内存会话重启后由完整历史恢复。
 
-## 10. 实施前需要确定的参数
+## 10. 正式上游验收与部署前待确认项
 
 - 选择有 Responses API 访问权的项目、测试模型和费用上限。真实流量测试依赖这三项。
 - 明确敏感词规则、可脱敏目录和受支持的工具清单。默认使用合成测试数据验证策略。
-- 记录 Windows 原版 CLI 版本，确认会话头、请求编码和工具类型。按第 8 节验证线程标识与显式键配置。
+- 记录服务器 Fork CLI 版本，确认会话头、请求编码和工具类型。按第 8 节验证线程标识与显式键配置。
 - 记录 Provider 的可选状态头与缓存字段支持情况。未观察到的能力保留为待验证项。
