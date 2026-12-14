@@ -6,6 +6,7 @@ import contextlib
 from http.client import HTTPConnection, IncompleteRead
 from http.server import ThreadingHTTPServer
 import json
+import ssl
 from pathlib import Path
 import tempfile
 import threading
@@ -86,7 +87,7 @@ class Faults(LocalEndpoint):
                 for _ in range(60):
                     self.wfile.write(FIRST)
                     time.sleep(.05)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
                 self.server.cancelled.set()
             return
         if mode == 'broken':

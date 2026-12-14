@@ -76,8 +76,18 @@ impl Upstream {
                 })) => (status, headers.unwrap_or_default()),
                 Err(ApiError::Api { status, .. }) => (status, HeaderMap::new()),
                 Err(ApiError::Transport(TransportError::Timeout)) => return Err(Failure::timeout()),
-                Err(_) => return Err(Failure::protocol()),
+                Err(_) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"upstream_transport_error"})
+                    );
+                    return Err(Failure::protocol());
+                }
             };
+            println!(
+                "{}",
+                serde_json::json!({"event":"upstream_http_error", "status":status.as_u16()})
+            );
             if status == StatusCode::UNAUTHORIZED {
                 let credentials = self.credentials.clone();
                 let retry = *attempts == 1;

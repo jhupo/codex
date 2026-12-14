@@ -9,7 +9,10 @@ use codex_login::{
 use codex_model_provider::auth_provider_from_auth;
 use codex_protocol::{auth::AuthMode, config_types::ForcedLoginMethod};
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::Instant,
+};
 
 use crate::config::Config;
 
@@ -35,10 +38,20 @@ struct Rejected {
     retry_at: Option<Instant>,
 }
 
+impl Rejected {
+    fn blocks(&self, snapshot: &Snapshot) -> bool {
+        self.revision == snapshot.revision
+            && self
+                .retry_at
+                .is_none_or(|deadline| Instant::now() < deadline)
+    }
+}
+
 pub struct Credentials {
     manager: Arc<AuthManager>,
     account: String,
     user: Option<String>,
+    recovery: Semaphore,
     failed: Mutex<Option<Rejected>>,
     cooldown: Duration,
     access_hash: blake3::Hash,
@@ -77,6 +90,7 @@ impl Credentials {
             manager,
             account: auth.get_account_id().context("ChatGPT account required")?,
             user: auth.get_chatgpt_user_id(),
+            recovery: Semaphore::new(1),
             failed: Mutex::new(None),
             cooldown: config.cooldown,
             access_hash: blake3::hash(access.as_bytes()),
@@ -117,16 +131,17 @@ impl Credentials {
 
     // Reconcile logout or a new login on disk without making readiness send requests.
     async fn load(&self, refresh: bool) -> Option<Snapshot> {
-        let mut failed = self.failed.lock().await;
         self.manager.reload_with_cached_auth().await.ok()?;
         let snapshot = self.snapshot(self.manager.auth_cached()?)?;
-        if failed.as_ref().is_some_and(|f| {
-            f.revision == snapshot.revision
-                && f.retry_at.is_none_or(|deadline| Instant::now() < deadline)
-        }) {
+        if self
+            .failed
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|f| f.blocks(&snapshot))
+        {
             return None;
         }
-        *failed = None;
         if refresh {
             self.snapshot(self.manager.auth().await?)
         } else {
@@ -143,11 +158,14 @@ impl Credentials {
     }
 
     pub async fn rejected(&self, sent: Snapshot, retry: bool) -> Option<Snapshot> {
-        let mut failed = self.failed.lock().await;
+        let _permit = self.recovery.acquire().await.ok()?;
         let current = self.snapshot(self.manager.auth_cached()?)?;
-        if failed
+        if self
+            .failed
+            .lock()
+            .await
             .as_ref()
-            .is_some_and(|f| f.revision == current.revision)
+            .is_some_and(|f| f.blocks(&current))
         {
             return None;
         }
@@ -170,7 +188,7 @@ impl Credentials {
                 Err(_) => {}
             }
         }
-        *failed = Some(Rejected {
+        *self.failed.lock().await = Some(Rejected {
             revision: sent.revision,
             retry_at,
         });
