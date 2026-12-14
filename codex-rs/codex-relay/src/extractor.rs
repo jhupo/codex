@@ -5,7 +5,7 @@ use crate::{
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Deserialize, Serialize)]
 pub struct RelayRequest {
@@ -88,25 +88,22 @@ impl RelayRequest {
         if !config.models.contains(&request.model) {
             return Err(Failure::bad("model_not_allowed"));
         }
-        for (key, value) in &request.extra {
-            match key.as_str() {
-                "previous_response_id" if value.is_null() => {}
-                "service_tier"
-                | "stream_options"
-                | "request_country"
-                | "access_programs"
-                | "prompt_cache_options"
-                    if value.is_null() => {}
-                _ => {
-                    let mut error = Failure::bad("unsupported_field");
-                    if key.len() <= 64
-                        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
-                        error.field = Some(key.clone());
-                    }
-                    return Err(error);
-                }
+        if request
+            .extra
+            .get("previous_response_id")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(Failure::bad("unsupported_field"));
+        }
+        if !request.extra.is_empty() {
+            if config.strict_fields {
+                return Err(Failure::bad("unsupported_field"));
             }
+            println!(
+                "{}",
+                json!({"level":"warn", "event":"ignored_fields", "count":request.extra.len()})
+            );
+            request.extra.clear();
         }
         request.stream = true;
         request.store = false;
@@ -117,7 +114,7 @@ impl RelayRequest {
         }
         let items = request
             .input
-            .as_array_mut()
+            .as_array()
             .filter(|v| !v.is_empty())
             .ok_or_else(Failure::invalid)?;
         let has_instructions = validate_history(items, config)?;
@@ -126,25 +123,26 @@ impl RelayRequest {
             .as_ref()
             .is_none_or(|s| s.trim().is_empty())
         {
-            let default = if has_instructions {
-                "Follow the supplied instructions.".to_owned()
+            request.instructions = if has_instructions {
+                None
             } else {
-                config
-                    .instructions
-                    .clone()
-                    .unwrap_or_else(|| "You are a helpful coding assistant.".to_owned())
+                Some(
+                    config
+                        .instructions
+                        .clone()
+                        .unwrap_or_else(|| "You are a helpful coding assistant.".to_owned()),
+                )
             };
-            request.instructions = Some(default);
         }
-        if let Some(text) = &mut request.instructions {
-            filter(text, config, true)?;
+        if let Some(text) = &request.instructions {
+            filter(text, config)?;
         }
         Ok(request)
     }
 
-    fn validate_options(&mut self, config: &Config) -> Result<()> {
+    fn validate_options(&self, config: &Config) -> Result<()> {
         let mut names = HashSet::new();
-        for tool in self.tools.iter_mut().flatten() {
+        for tool in self.tools.iter().flatten() {
             validate_tool(tool, config, true)?;
             if !names.insert(tool["name"].as_str().ok_or_else(Failure::invalid)?) {
                 return Err(Failure::invalid());
@@ -190,7 +188,7 @@ impl RelayRequest {
                 return Err(Failure::invalid());
             }
         }
-        if let Some(text) = &mut self.text {
+        if let Some(text) = &self.text {
             if !text.is_object()
                 || text
                     .get("verbosity")
@@ -198,7 +196,7 @@ impl RelayRequest {
             {
                 return Err(Failure::invalid());
             }
-            if let Some(format) = text.get_mut("format") {
+            if let Some(format) = text.get("format") {
                 if !matches!(
                     format["type"].as_str(),
                     Some("text" | "json_object" | "json_schema")
@@ -212,7 +210,7 @@ impl RelayRequest {
     }
 }
 
-fn validate_tool(tool: &mut Value, config: &Config, allow_namespace: bool) -> Result<()> {
+fn validate_tool(tool: &Value, config: &Config, allow_namespace: bool) -> Result<()> {
     if tool["name"].as_str().is_none_or(str::is_empty) {
         return Err(Failure::invalid());
     }
@@ -220,8 +218,8 @@ fn validate_tool(tool: &mut Value, config: &Config, allow_namespace: bool) -> Re
         Some("function" | "custom") => {}
         Some("namespace") if allow_namespace => {
             let children = tool
-                .get_mut("tools")
-                .and_then(Value::as_array_mut)
+                .get("tools")
+                .and_then(Value::as_array)
                 .ok_or_else(Failure::invalid)?;
             for child in children {
                 validate_tool(child, config, false)?;
@@ -229,10 +227,10 @@ fn validate_tool(tool: &mut Value, config: &Config, allow_namespace: bool) -> Re
         }
         _ => return Err(Failure::bad("unsupported_tool")),
     }
-    if let Some(Value::String(s)) = tool.get_mut("description") {
-        filter(s, config, true)?;
+    if let Some(Value::String(s)) = tool.get("description") {
+        filter(s, config)?;
     }
-    if let Some(params) = tool.get_mut("parameters") {
+    if let Some(params) = tool.get("parameters") {
         if !params.is_object() {
             return Err(Failure::invalid());
         }
@@ -241,7 +239,7 @@ fn validate_tool(tool: &mut Value, config: &Config, allow_namespace: bool) -> Re
     Ok(())
 }
 
-fn filter(text: &mut String, config: &Config, rewrite: bool) -> Result<()> {
+fn filter(text: &str, config: &Config) -> Result<()> {
     for (index, rule) in config.blocked.iter().enumerate() {
         if text.contains(rule) {
             let mut error = Failure::bad("policy_rejected");
@@ -249,27 +247,22 @@ fn filter(text: &mut String, config: &Config, rewrite: bool) -> Result<()> {
             return Err(error);
         }
     }
-    for prefix in &config.prefixes {
-        if text.contains(prefix) {
-            if !rewrite {
-                return Err(Failure::bad("policy_rejected"));
-            }
-            *text = text.replace(prefix, "<home>");
-        }
+    if codex_secrets::redact_secrets(text.to_owned()) != text {
+        return Err(Failure::bad("policy_rejected"));
     }
     Ok(())
 }
 
-fn protected(value: &mut Value, config: &Config) -> Result<()> {
+fn protected(value: &Value, config: &Config) -> Result<()> {
     match value {
-        Value::String(s) => filter(s, config, false)?,
+        Value::String(s) => filter(s, config)?,
         Value::Array(a) => {
             for item in a {
                 protected(item, config)?;
             }
         }
         Value::Object(obj) => {
-            for item in obj.values_mut() {
+            for item in obj.values() {
                 protected(item, config)?;
             }
         }
@@ -278,17 +271,17 @@ fn protected(value: &mut Value, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn content(value: &mut Value, config: &Config) -> Result<()> {
+fn content(value: &Value, config: &Config) -> Result<()> {
     match value {
-        Value::String(s) => filter(s, config, true),
+        Value::String(s) => filter(s, config),
         Value::Array(parts) => {
             for part in parts {
                 match part["type"].as_str() {
                     Some("input_text" | "output_text" | "summary_text" | "reasoning_text") => {
-                        let Some(Value::String(s)) = part.get_mut("text") else {
+                        let Some(Value::String(s)) = part.get("text") else {
                             return Err(Failure::invalid());
                         };
-                        filter(s, config, true)?;
+                        filter(s, config)?;
                     }
                     Some("input_image") if part["image_url"].is_string() => {}
                     _ => return Err(Failure::invalid()),
@@ -300,24 +293,23 @@ fn content(value: &mut Value, config: &Config) -> Result<()> {
     }
 }
 
-fn validate_history(items: &mut [Value], config: &Config) -> Result<bool> {
+fn validate_history(items: &[Value], config: &Config) -> Result<bool> {
     let invalid = || Failure::bad("invalid_tool_history");
-    let mut calls = HashMap::new();
+    let mut outputs = HashSet::new();
     let mut instructions = false;
     for item in items {
         let kind = item
             .get("type")
             .and_then(Value::as_str)
-            .unwrap_or("message")
-            .to_owned();
+            .unwrap_or("message");
         if kind != "reasoning" && item.get("encrypted_content").is_some() {
             return Err(Failure::invalid());
         }
-        match kind.as_str() {
+        match kind {
             "additional_tools" if item["role"] == "developer" => {
                 let tools = item
-                    .get_mut("tools")
-                    .and_then(Value::as_array_mut)
+                    .get("tools")
+                    .and_then(Value::as_array)
                     .ok_or_else(Failure::invalid)?;
                 for tool in tools {
                     validate_tool(tool, config, true)?;
@@ -329,7 +321,7 @@ fn validate_history(items: &mut [Value], config: &Config) -> Result<bool> {
                     return Err(Failure::invalid());
                 }
                 let base = matches!(role, "developer" | "system");
-                let data = item.get_mut("content").ok_or_else(Failure::invalid)?;
+                let data = item.get("content").ok_or_else(Failure::invalid)?;
                 content(data, config)?;
                 let nonempty = |text: &str| !text.trim().is_empty();
                 instructions |= base
@@ -349,7 +341,7 @@ fn validate_history(items: &mut [Value], config: &Config) -> Result<bool> {
                     return Err(Failure::invalid());
                 }
                 for key in ["summary", "content"] {
-                    if let Some(v) = item.get_mut(key)
+                    if let Some(v) = item.get(key)
                         && !v.is_null()
                     {
                         content(v, config)?;
@@ -357,38 +349,31 @@ fn validate_history(items: &mut [Value], config: &Config) -> Result<bool> {
                 }
             }
             "function_call" | "custom_tool_call" => {
-                let id = item["call_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(invalid)?
-                    .to_owned();
                 let key = if kind == "function_call" {
                     "arguments"
                 } else {
                     "input"
                 };
                 if item["name"].as_str().is_none_or(str::is_empty)
-                    || calls.insert(id, kind).is_some()
+                    || item["call_id"].as_str().is_none_or(str::is_empty)
                 {
                     return Err(invalid());
                 }
-                let Some(Value::String(args)) = item.get_mut(key) else {
+                let Some(Value::String(args)) = item.get(key) else {
                     return Err(invalid());
                 };
-                filter(args, config, false)?;
+                filter(args, config)?;
                 if key == "arguments" {
-                    let mut parsed: Value = serde_json::from_str(args).map_err(|_| invalid())?;
-                    protected(&mut parsed, config)?;
+                    let parsed: Value = serde_json::from_str(args).map_err(|_| invalid())?;
+                    protected(&parsed, config)?;
                 }
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let id = item["call_id"].as_str().ok_or_else(invalid)?;
-                let call = calls.get_mut(id).ok_or_else(invalid)?;
-                if Some(call.as_str()) != kind.strip_suffix("_output") {
+                if id.is_empty() || !outputs.insert(id) {
                     return Err(invalid());
                 }
-                call.clear();
-                content(item.get_mut("output").ok_or_else(invalid)?, config)?;
+                content(item.get("output").ok_or_else(invalid)?, config)?;
             }
             _ => return Err(Failure::bad("unsupported_input")),
         }

@@ -7,7 +7,7 @@ pub struct Config {
     pub codex_home: PathBuf,
     pub models: Vec<String>,
     pub blocked: Vec<String>,
-    pub prefixes: Vec<String>,
+    pub strict_fields: bool,
     pub instructions: Option<String>,
     pub fallback: bool,
     pub in_flight: usize,
@@ -74,7 +74,9 @@ impl Config {
                 .into(),
             models,
             blocked: list("BLOCKED_TERMS"),
-            prefixes: list("REDACT_PATH_PREFIXES"),
+            strict_fields: env::var("STRICT_FIELDS")
+                .unwrap_or_else(|_| "false".into())
+                .parse()?,
             instructions: env::var("DEFAULT_INSTRUCTIONS")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),

@@ -105,6 +105,7 @@ pub struct Transfer {
     pub idle: Duration,
     pub limit: usize,
     pub attempts: u8,
+    pub state_sent: bool,
     pub state_present: bool,
 }
 
@@ -176,7 +177,8 @@ impl Transfer {
                 json!({
                     "request_id": self.id, "status": 200, "session": self.lease.session,
                     "turn_generation": self.lease.generation, "transition": self.lease.transition,
-                    "state_present": self.state_present, "upstream_attempts": self.attempts,
+                    "state_sent": self.state_sent, "state_present": self.state_present,
+                    "upstream_attempts": self.attempts,
                     "first_byte_ms": first_ms, "duration_ms": self.start.elapsed().as_millis(),
                     "bytes_out": bytes_out, "end_reason": reason,
                 })

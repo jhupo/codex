@@ -107,7 +107,7 @@ class Faults(LocalEndpoint):
         self.wfile.write(FIRST + END)
 
 
-def check(endpoint, server):
+def check(endpoint, server, strict=False):
     url = urlsplit(endpoint)
 
     def send(mode, key='test', turn=None, extra=None, status=200, override=None):
@@ -145,20 +145,30 @@ def check(endpoint, server):
             conn.request('GET', '/readyz')
             return conn.getresponse().status
 
+    if strict:
+        send('unknown', extra={'new_optional_field': True}, status=400)
+        assert not server.seen
+        print('PASS: strict field validation')
+        return
     send('auth', status=401, override={'Authorization': 'Bearer wrong'})
     send('compression', status=415, override={'Content-Encoding': 'gzip'})
     send('size' * 1500, status=413)
     send('blocked-word', status=400)
     send('unknown', extra={'previous_response_id': 'resp_other'}, status=400)
-    send([{'type': 'function_call_output', 'call_id': 'unknown', 'output': 'ok'}], status=400)
+    send('token=synthetic-fixture-value', status=400)
+    send([{'type': 'function_call_output', 'call_id': '', 'output': 'ok'}], status=400)
     assert not server.seen
+    send([{'type': 'function_call_output', 'call_id': 'truncated', 'output': 'ok'}])
+    assert server.seen[-1][1]['instructions'] == 'default'
     send([{'role': 'developer', 'content': 'original'},
           {'type': 'reasoning', 'encrypted_content': 'blocked-word', 'summary': []},
-          {'role': 'user', 'content': '/fixture/home/a'}], extra={'stream': False, 'store': True})
+          {'role': 'user', 'content': '/fixture/home/a'}], extra={'stream': False, 'store': True,
+              'prompt_cache_key': 'untrusted', 'new_optional_field': True})
     data = server.seen[-1][1]
-    assert data['stream'] and not data['store'] and data['instructions'] == 'Follow the supplied instructions.'
+    assert data['stream'] and not data['store'] and 'instructions' not in data
+    assert data['prompt_cache_key'] != 'untrusted' and 'new_optional_field' not in data
     assert data['input'][1]['encrypted_content'] == 'blocked-word'
-    assert data['input'][-1]['content'] == '<home>/a'
+    assert data['input'][-1]['content'] == '/fixture/home/a'
     print('PASS: access, encoding, size, policy, instructions, opaque content, tool history')
     send('unavailable-upstream', key='unavailable-upstream', status=503)
     send('empty', key='empty', status=502)
@@ -197,7 +207,7 @@ def check(endpoint, server):
         server.release.set()
         active.result()
         send('new', key='same', turn='b')
-        send('stale', key='same', turn='a', status=409)
+        send('revisit', key='same', turn='a')
         send('next', key='same', turn='b')
         start = len(server.seen)
         list(pool.map(lambda i: send('rotate', key=f'rotate-{i}'), range(32)))
@@ -206,7 +216,7 @@ def check(endpoint, server):
         assert len(calls) == 64
         assert sum(h == 'Bearer second' for h, _ in calls) == 32
         assert len({body['prompt_cache_key'] for _, body in calls}) == 32
-    print('PASS: session exclusion, stale turn rollback, 32 concurrent 401s and 32 retries')
+    print('PASS: session exclusion, turn ID changes, 32 concurrent 401s and 32 retries')
     failure = send('invalid', key='invalid', status=502)
     assert failure['X-Relay-Account-Health'] == 'auth_invalid' and failure['Retry-After'] == '2'
     assert ready() == 503
@@ -233,9 +243,14 @@ if __name__ == '__main__':
     args = parser.parse_args()
     settings = ['MAX_IN_FLIGHT=36', 'MAX_BODY_BYTES=4096', 'DEFAULT_INSTRUCTIONS=default',
                 'SESSION_TTL_SECS=2', 'FIRST_BYTE_TIMEOUT_SECS=4', 'STREAM_IDLE_SECS=1', 'RELOAD_COOLDOWN_SECS=1',
-                'BLOCKED_TERMS=blocked-word', 'REDACT_PATH_PREFIXES=/fixture/home']
+                'BLOCKED_TERMS=blocked-word']
     with tempfile.TemporaryDirectory() as directory, Fixture(Path(directory)) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         with container(args.image, Path(directory), server, settings) as endpoint:
             check(endpoint, server)
+        server.shutdown()
+    with tempfile.TemporaryDirectory() as directory, Fixture(Path(directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with container(args.image, Path(directory), server, ['STRICT_FIELDS=true']) as endpoint:
+            check(endpoint, server, strict=True)
         server.shutdown()

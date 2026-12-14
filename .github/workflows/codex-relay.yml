@@ -10,6 +10,7 @@ on:
       - codex-rs/codex-api/**
       - codex-rs/codex-client/**
       - codex-rs/login/**
+      - codex-rs/secrets/**
       - codex-rs/model-provider/**
       - codex-rs/model-provider-info/**
       - codex-rs/http-client/**

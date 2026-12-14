@@ -253,11 +253,13 @@ def container(image, root, server, settings=()):
         if not completed:
             print(logs[-1200:])
         elif settings:
-            assert sum(r.get('event') == 'oauth_refreshed' for r in records) == 2
+            if transfers:
+                assert sum(r.get('event') == 'oauth_refreshed' for r in records) == 2
             assert all(r.get('upstream_attempts', 0) <= 2 for r in records)
         elif len(transfers) > 1:
             assert [r['turn_generation'] for r in transfers] == [1] * 4 + [2] * 3
             assert len({r['session'] for r in transfers}) == 1
+            assert [r['state_sent'] for r in transfers] == [False, True, True, True, False, True, True]
             assert all(r['end_reason'] == 'completed' for r in transfers)
             print('PASS: single session, expected turn generations and terminal events')
         else:

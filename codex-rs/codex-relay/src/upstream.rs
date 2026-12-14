@@ -5,10 +5,12 @@ use crate::{
 };
 use axum::http::{HeaderMap, StatusCode};
 use codex_api::{
-    ApiError, Compression, Provider, ReqwestTransport, ResponsesClient, RetryConfig, TransportError,
+    ApiError, Compression, Provider, ReqwestTransport, ResponsesClient, TransportError,
 };
 use codex_client::{EncodedJsonBody, StreamResponse};
-use std::{sync::Arc, time::Duration};
+use codex_model_provider_info::ModelProviderInfo;
+use codex_protocol::auth::AuthMode;
+use std::sync::Arc;
 
 pub struct Upstream {
     transport: ReqwestTransport,
@@ -25,20 +27,18 @@ impl Upstream {
             .redirect(reqwest::redirect::Policy::none());
         let client = codex_http_client::build_reqwest_client_with_custom_ca(builder)?;
         let transport = ReqwestTransport::new(client);
-        let provider = Provider {
-            name: "relay".into(),
-            base_url: codex_model_provider::CHATGPT_CODEX_BASE_URL.into(),
-            query_params: None,
-            headers: codex_login::default_client::default_headers(),
-            retry: RetryConfig {
-                max_attempts: 0,
-                base_delay: Duration::ZERO,
-                retry_429: false,
-                retry_5xx: false,
-                retry_transport: false,
-            },
-            stream_idle_timeout: config.idle,
-        };
+        let mut info = ModelProviderInfo::create_openai_provider(None);
+        info.env_http_headers = None;
+        info.request_max_retries = Some(0);
+        info.stream_max_retries = Some(0);
+        info.supports_websockets = false;
+        let mut provider = info.to_api_provider(Some(AuthMode::Chatgpt))?;
+        provider
+            .headers
+            .extend(codex_login::default_client::default_headers());
+        provider.stream_idle_timeout = config.idle;
+        provider.retry.retry_5xx = false;
+        provider.retry.retry_transport = false;
         Ok(Self {
             transport,
             provider,
@@ -53,7 +53,7 @@ impl Upstream {
         attempts: &mut u8,
     ) -> Result<StreamResponse> {
         body.omit_from_logs();
-        let mut key = self
+        let mut snapshot = self
             .credentials
             .current()
             .await
@@ -63,7 +63,7 @@ impl Upstream {
             let client = ResponsesClient::new(
                 self.transport.clone(),
                 self.provider.clone(),
-                key.provider.clone(),
+                snapshot.provider.clone(),
             );
             let result = client
                 .stream_raw(body.clone(), headers.clone(), Compression::None)
@@ -92,9 +92,10 @@ impl Upstream {
                 let credentials = self.credentials.clone();
                 let retry = *attempts == 1;
                 // Finish persisting a rotated grant even if the client disconnects.
-                let recovery = tokio::spawn(async move { credentials.rejected(key, retry).await });
+                let recovery =
+                    tokio::spawn(async move { credentials.rejected(snapshot, retry).await });
                 if let Ok(Some(next)) = recovery.await {
-                    key = next;
+                    snapshot = next;
                     continue;
                 }
             }

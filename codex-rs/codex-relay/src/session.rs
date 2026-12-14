@@ -3,8 +3,7 @@ use crate::{
     extractor::{RelayRequest, single},
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -17,11 +16,7 @@ struct History {
     model: String,
     generation: u64,
     turn: Option<Digest>,
-    previous: VecDeque<Digest>,
     thread: Option<Digest>,
-    count: usize,
-    prefix: Digest,
-    semantic: Digest,
     interrupted: bool,
     turn_state: Option<HeaderValue>,
 }
@@ -97,7 +92,13 @@ impl Store {
         };
         let thread = thread.map(|s| self.hash(s.as_bytes()));
         let turn = r.turn(headers)?.map(|s| self.hash(s.as_bytes()));
-        let items = r.input.as_array().ok_or_else(Failure::invalid)?;
+        let tool_output = matches!(
+            r.input
+                .as_array()
+                .and_then(|items| items.last())
+                .and_then(|item| item["type"].as_str()),
+            Some("function_call_output" | "custom_tool_call_output")
+        );
         let id = Uuid::new_v4();
         let now = Instant::now();
         let previous = {
@@ -135,22 +136,12 @@ impl Store {
             transition: "start",
             committed: false,
         };
-        // Hash outside the store lock. A dropped lease rolls back the reservation on any error.
-        let digest = |v: &[Value]| -> Result<Digest> {
-            Ok(self.hash(&serde_json::to_vec(v).map_err(|_| Failure::invalid())?))
-        };
-        let semantic = self.hash(&serde_json::to_vec(r).map_err(|_| Failure::invalid())?);
-        let prefix = digest(items)?;
         let mut next = History {
             uuid: lease.session,
             model: r.model.clone(),
             generation: 1,
             turn,
             thread,
-            previous: VecDeque::new(),
-            count: items.len(),
-            prefix,
-            semantic,
             interrupted: false,
             turn_state: None,
         };
@@ -160,50 +151,17 @@ impl Store {
             }
             next.thread = thread.or(old.thread);
             if old.model == r.model {
-                if turn.is_some_and(|v| old.previous.contains(&v)) {
-                    return Err(Failure::new(StatusCode::CONFLICT, "stale_turn"));
-                }
-                let extends =
-                    items.len() >= old.count && digest(&items[..old.count])? == old.prefix;
-                let added = if extends {
-                    &items[old.count..]
-                } else {
-                    &items[..]
-                };
-                let has_user = added.iter().any(|item| item["role"] == "user");
-                let has_tool = added.iter().any(|item| {
-                    matches!(
-                        item["type"].as_str(),
-                        Some("function_call_output" | "custom_tool_call_output")
-                    )
-                });
-                let same_turn = match (turn, old.turn) {
-                    (Some(a), Some(b)) => a == b,
-                    (Some(_), None) if !extends && has_user => false,
-                    _ if semantic == old.semantic => old.interrupted,
-                    _ if extends && has_user => false,
-                    _ if extends && has_tool => true,
-                    _ if !extends && has_user && thread.is_some() => false,
-                    _ => return Err(Failure::bad("ambiguous_history")),
+                let same_turn = match turn {
+                    Some(id) => old.turn == Some(id),
+                    None => tool_output,
                 };
                 next.uuid = old.uuid;
                 next.generation = old.generation;
-                next.previous = old.previous;
                 if same_turn {
                     next.turn = turn.or(old.turn);
                     next.turn_state = old.turn_state;
-                    lease.transition = if old.interrupted && semantic == old.semantic {
-                        "retry"
-                    } else {
-                        "continue"
-                    };
+                    lease.transition = if old.interrupted { "retry" } else { "continue" };
                 } else {
-                    if let Some(last) = old.turn {
-                        next.previous.push_back(last);
-                    }
-                    if next.previous.len() > 32 {
-                        next.previous.pop_front();
-                    }
                     next.generation += 1;
                     lease.transition = "new_turn";
                 }
@@ -315,9 +273,9 @@ mod tests {
         ));
         next.committed = true;
         drop(next);
-        let retry = store.begin(&req, &headers, false)?;
-        assert_eq!(retry.generation, 2);
-        assert_eq!(retry.transition, "retry");
+        let new_turn = store.begin(&req, &headers, false)?;
+        assert_eq!(new_turn.generation, 3);
+        assert_eq!(new_turn.transition, "new_turn");
         Ok(())
     }
 

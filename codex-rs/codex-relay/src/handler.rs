@@ -140,10 +140,12 @@ async fn handle(
     let mut lease = app.sessions.begin(&request, headers, cfg.fallback)?;
     request.prompt_cache_key = Some(lease.session.to_string());
     let encoded = EncodedJsonBody::encode(&request).map_err(|_| Failure::invalid())?;
+    let upstream_headers = lease.upstream_headers();
+    let state_sent = upstream_headers.contains_key("x-codex-turn-state");
     let (response, first) = timeout_at(deadline.min(Instant::now() + cfg.first), async {
         let mut response = app
             .upstream
-            .send(encoded, lease.upstream_headers(), attempts)
+            .send(encoded, upstream_headers, attempts)
             .await?;
         let first = match response.headers.get(header::CONTENT_TYPE) {
             Some(value) if value.to_str().is_ok_and(|s| media(s, "text/event-stream")) => {
@@ -174,6 +176,7 @@ async fn handle(
         idle: cfg.idle,
         limit: cfg.max_event,
         attempts: *attempts,
+        state_sent,
         state_present: response.headers.contains_key("x-codex-turn-state"),
     };
     let body = transfer.body(first, response.bytes);
