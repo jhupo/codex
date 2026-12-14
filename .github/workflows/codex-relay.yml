@@ -66,12 +66,15 @@ jobs:
         run: |
           cargo test --locked -p codex-api --test clients
           cargo test --locked -p codex-relay
+          cargo test --locked -p codex-model-provider --lib auth_refresh_tests
           cargo build --locked --release -p codex-relay
           strip target/release/codex-relay
 
       - name: Smoke test the final image before publishing
         run: |
           docker build --file Dockerfile.relay.ci --tag "$IMAGE:$GITHUB_SHA" .
+          docker run --rm --entrypoint /usr/bin/ldd "$IMAGE:$GITHUB_SHA" /usr/local/bin/codex-relay | tee "$RUNNER_TEMP/relay-libs"
+          if grep -q 'not found' "$RUNNER_TEMP/relay-libs"; then exit 1; fi
           python3 -B codex-rs/codex-relay/tests/smoke.py --image "$IMAGE:$GITHUB_SHA"
           python3 -B codex-rs/codex-relay/tests/faults.py --image "$IMAGE:$GITHUB_SHA"
 
@@ -86,8 +89,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           docker push "$IMAGE:$GITHUB_SHA"
+          published=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")
+          [[ "$published" == "$IMAGE@sha256:"* ]]
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/feat/codex-relay" --jq .sha)
           if [[ "$GITHUB_REF" == refs/heads/feat/codex-relay && "$head" == "$GITHUB_SHA" ]]; then
-            docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+            docker tag "$published" "$IMAGE:latest"
             docker push "$IMAGE:latest"
           fi

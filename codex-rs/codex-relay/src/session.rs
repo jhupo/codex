@@ -280,6 +280,40 @@ mod tests {
     }
 
     #[test]
+    fn missing_turn_id_only_continues_on_tool_output() -> Result<()> {
+        let store = Store::new(1, Duration::from_secs(60));
+        let mut headers = HeaderMap::new();
+        headers.insert("thread-id", HeaderValue::from_static("fixture"));
+        let mut req = request("repeat").map_err(|_| Failure::invalid())?;
+        let mut first = store.begin(&req, &headers, false)?;
+        let mut response = HeaderMap::new();
+        response.insert("x-codex-turn-state", HeaderValue::from_static("first"));
+        first.capture_state(&response);
+        first.committed = true;
+        first.finish(false);
+
+        for kind in ["function_call_output", "custom_tool_call_output"] {
+            req.input = json!([{"type": kind, "call_id": "a", "output": "done"}]);
+            let mut lease = store.begin(&req, &headers, false)?;
+            assert_eq!(lease.generation, 1);
+            assert_eq!(lease.upstream_headers()["x-codex-turn-state"], "first");
+            response.insert("x-codex-turn-state", HeaderValue::from_static("later"));
+            lease.capture_state(&response);
+            lease.committed = true;
+            lease.finish(false);
+        }
+        let next = store.begin(
+            &request("repeat").map_err(|_| Failure::invalid())?,
+            &headers,
+            false,
+        )?;
+        assert_eq!(next.generation, 2);
+        assert_eq!(next.session, first.session);
+        assert!(!next.upstream_headers().contains_key("x-codex-turn-state"));
+        Ok(())
+    }
+
+    #[test]
     fn reject_conflicting_metadata_and_mismatched_thread() -> Result<()> {
         let store = Store::new(4, Duration::from_secs(60));
         let mut headers = HeaderMap::new();
@@ -302,7 +336,12 @@ mod tests {
             "x-codex-turn-metadata",
             HeaderValue::from_static(r#"{"turn_id":"one"}"#),
         );
-        req=serde_json::from_value(json!({"model":"test", "input":[], "client_metadata":{"x-codex-turn-metadata":r#"{"turn_id":"two"}"#}})).map_err(|_|Failure::invalid())?;
+        req = serde_json::from_value(json!({
+            "model": "test",
+            "input": [],
+            "client_metadata": {"x-codex-turn-metadata": r#"{"turn_id":"two"}"#},
+        }))
+        .map_err(|_| Failure::invalid())?;
         assert!(matches!(
             req.turn(&headers),
             Err(Failure {
