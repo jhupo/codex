@@ -254,3 +254,79 @@ impl Drop for Lease {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use serde_json::json;
+
+    fn request(text: &str) -> serde_json::Result<RelayRequest> {
+        serde_json::from_value(json!({"model":"test", "input":[{"role":"user", "content":text}]}))
+    }
+
+    #[test]
+    fn rollback_and_late_drop_preserve_active_lease() -> Result<()> {
+        let store = Store::new(1, Duration::from_secs(60));
+        let mut headers = HeaderMap::new();
+        headers.insert("thread-id", HeaderValue::from_static("fixture"));
+        let req = request("repeat").map_err(|_| Failure::invalid())?;
+        let mut first = store.begin(&req, &headers, false)?;
+        first.committed = true;
+        first.finish(false);
+        let rolled_back = store.begin(&req, &headers, false)?;
+        assert_eq!(rolled_back.generation, 2);
+        drop(rolled_back);
+        let mut next = store.begin(&req, &headers, false)?;
+        assert_eq!(next.generation, 2);
+        assert_eq!(next.session, first.session);
+        drop(first);
+        assert!(matches!(
+            store.begin(&req, &headers, false),
+            Err(Failure {
+                code: "session_busy",
+                ..
+            })
+        ));
+        next.committed = true;
+        drop(next);
+        let retry = store.begin(&req, &headers, false)?;
+        assert_eq!(retry.generation, 2);
+        assert_eq!(retry.transition, "retry");
+        Ok(())
+    }
+
+    #[test]
+    fn reject_conflicting_metadata_and_mismatched_thread() -> Result<()> {
+        let store = Store::new(4, Duration::from_secs(60));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-relay-session-key", HeaderValue::from_static("test"));
+        headers.insert("thread-id", HeaderValue::from_static("first"));
+        let mut req = request("text").map_err(|_| Failure::invalid())?;
+        let mut lease = store.begin(&req, &headers, false)?;
+        lease.committed = true;
+        lease.finish(false);
+        headers.insert("thread-id", HeaderValue::from_static("second"));
+        assert!(matches!(
+            store.begin(&req, &headers, false),
+            Err(Failure {
+                code: "session_identity_conflict",
+                ..
+            })
+        ));
+        headers.insert("thread-id", HeaderValue::from_static("first"));
+        headers.insert(
+            "x-codex-turn-metadata",
+            HeaderValue::from_static(r#"{"turn_id":"one"}"#),
+        );
+        req=serde_json::from_value(json!({"model":"test", "input":[], "client_metadata":{"x-codex-turn-metadata":r#"{"turn_id":"two"}"#}})).map_err(|_|Failure::invalid())?;
+        assert!(matches!(
+            req.turn(&headers),
+            Err(Failure {
+                code: "invalid_turn_metadata",
+                ..
+            })
+        ));
+        Ok(())
+    }
+}

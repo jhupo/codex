@@ -20,7 +20,7 @@ FIRST = b': comment\r\n\r\ndata: {"type":"response.created"}\n\n'
 
 
 class Fixture(ThreadingHTTPServer):
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, root):
         super().__init__(('127.0.0.1', 0), Faults)
@@ -61,6 +61,10 @@ class Faults(BaseHTTPRequestHandler):
             self.server.rotate('third')
             self.send_response(401)
             self.send_header('Retry-After', '2')
+        elif mode == 'unavailable-upstream':
+            self.send_response(503)
+        elif mode == 'unchanged':
+            self.send_response(401)
         elif mode == 'limited':
             self.send_response(429)
             self.send_header('Retry-After', '8')
@@ -73,7 +77,7 @@ class Faults(BaseHTTPRequestHandler):
         self.send_header('Set-Cookie', 'fixture=value')
         self.end_headers()
         if mode == 'slow':
-            time.sleep(2)
+            time.sleep(5)
             return
         if mode in ('empty', 'html', 'invalid', 'limited') or (mode == 'rotate' and auth != 'Bearer second'):
             return
@@ -147,9 +151,24 @@ def check(endpoint, server):
     assert data['input'][1]['encrypted_content'] == 'blocked-word'
     assert data['input'][-1]['content'] == '<home>/a'
     print('PASS: access, encoding, size, policy, instructions, opaque content, tool history')
+    send('unavailable-upstream', key='unavailable-upstream', status=503)
     send('empty', key='empty', status=502)
     send('html', key='html', status=502)
+    send('repeat', key='repeat')
+    initial = server.seen[-1][1]['prompt_cache_key']
+    send('repeat', key='repeat')
+    assert server.seen[-1][1]['prompt_cache_key'] == initial
     send('slow', key='slow', status=504)
+    send('repeat', key='repeat')
+    assert server.seen[-1][1]['prompt_cache_key'] != initial
+    calls = [{'role': 'user', 'content': 'parallel'},
+             {'type': 'function_call', 'call_id': 'a', 'name': 'read', 'arguments': '{}'},
+             {'type': 'custom_tool_call', 'call_id': 'b', 'name': 'edit', 'input': 'patch'},
+             {'type': 'custom_tool_call_output', 'call_id': 'b', 'output': 'done'},
+             {'type': 'function_call_output', 'call_id': 'a', 'output': 'ok'}]
+    send(calls, key='parallel', turn='p')
+    send(calls + [calls[-1]], key='parallel', turn='p', status=400)
+    print('PASS: repeated turn, TTL, parallel tool outputs, duplicate rejection')
     send('broken', key='broken')
     send('cancel', key='cancel')
     assert server.cancelled.wait(2)
@@ -187,6 +206,10 @@ def check(endpoint, server):
     assert ready() == 200 and server.probes == 1
     send('recovered', key='recovered')
     assert server.seen[-1][0] == 'Bearer recovered'
+    before = len(server.seen)
+    send('unchanged', key='unchanged', status=502)
+    send('unchanged', key='unchanged', status=503)
+    assert len(server.seen) == before + 1 and ready() == 503
     print('PASS: second 401, unhealthy readiness, changed-key probe and recovery')
 
 
@@ -195,7 +218,7 @@ if __name__ == '__main__':
     parser.add_argument('--image', required=True)
     args = parser.parse_args()
     settings = ['MAX_IN_FLIGHT=36', 'MAX_BODY_BYTES=4096', 'DEFAULT_INSTRUCTIONS=default',
-                'FIRST_BYTE_TIMEOUT_SECS=1', 'STREAM_IDLE_SECS=1', 'RELOAD_COOLDOWN_SECS=1',
+                'SESSION_TTL_SECS=2', 'FIRST_BYTE_TIMEOUT_SECS=4', 'STREAM_IDLE_SECS=1', 'RELOAD_COOLDOWN_SECS=1',
                 'BLOCKED_TERMS=blocked-word', 'REDACT_PATH_PREFIXES=/fixture/home']
     with tempfile.TemporaryDirectory() as directory, Fixture(Path(directory)) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()

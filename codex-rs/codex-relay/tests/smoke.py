@@ -131,6 +131,7 @@ stream_max_retries = 0
         assert turns[0] != turns[-1] and turns == [turns[0]] * 4 + [turns[-1]] * 3
     else:
         assert len({b['prompt_cache_key'] for _, b in server.requests}) == 1
+        assert all('x-codex-turn-state' not in h for h, _ in server.requests)
         assert all('client_metadata' not in b for _, b in server.requests)
     print('PASS: 2 turns, 5 tool results, 7 requests, local git diff')
 
@@ -197,6 +198,8 @@ def container(image, root, port, settings=()):
             assert len({r['session'] for r in transfers}) == 1
             assert all(r['end_reason'] == 'completed' for r in transfers)
             print('PASS: single session, expected turn generations and terminal events')
+        else:
+            assert len(transfers) == 1 and transfers[0]['end_reason'] == 'completed'
 
 
 if __name__ == '__main__':

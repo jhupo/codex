@@ -68,7 +68,8 @@ jobs:
       - name: Smoke test the final image before publishing
         run: |
           docker build --file Dockerfile.relay.ci --tag "$IMAGE:$GITHUB_SHA" .
-          python3 codex-rs/codex-relay/tests/smoke.py --image "$IMAGE:$GITHUB_SHA"
+          python3 -B codex-rs/codex-relay/tests/smoke.py --image "$IMAGE:$GITHUB_SHA"
+          python3 -B codex-rs/codex-relay/tests/faults.py --image "$IMAGE:$GITHUB_SHA"
 
       - uses: docker/login-action@v3
         with:

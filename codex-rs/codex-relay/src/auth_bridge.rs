@@ -134,3 +134,26 @@ impl Credentials {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_complete_key_and_reject_empty_or_multiline_files() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("key");
+        assert!(read_key(&path).await.is_none());
+        for invalid in ["", "  ", "test\nother", "test key"] {
+            tokio::fs::write(&path, invalid).await?;
+            assert!(read_key(&path).await.is_none());
+        }
+        tokio::fs::write(&path, "test-key\n").await?;
+        assert!(
+            read_key(&path)
+                .await
+                .is_some_and(|key| key.is_sensitive() && key == "Bearer test-key")
+        );
+        Ok(())
+    }
+}
