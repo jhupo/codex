@@ -145,22 +145,20 @@ async fn handle(
             .upstream
             .send(encoded, lease.upstream_headers(), attempts)
             .await?;
-        let content_type = response.headers.get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()).unwrap_or_default();
-        let first = stream::first(&mut response.bytes).await.inspect_err(|_| {
-            println!("{}", json!({"request_id":id,"event":"missing_first_chunk"}));
-        })?;
-        if !media(content_type, "text/event-stream") {
-            let mime = content_type.split(';').next().unwrap_or_default().trim();
-            let format = if first.starts_with(b"data:") || first.starts_with(b"event:") {
-                "sse"
-            } else if first.starts_with(b"{") {
-                "json"
-            } else { "other" };
-            let mime = mime.chars().filter(|c| c.is_ascii_alphanumeric() || "/.-+".contains(*c)).take(48).collect::<String>();
-            println!("{}", json!({"request_id":id,"event":"unexpected_content_type","mime":mime,"format":format}));
-            return Err(Failure::protocol());
-        }
+        let first = match response.headers.get(header::CONTENT_TYPE) {
+            Some(value) if value.to_str().is_ok_and(|s| media(s, "text/event-stream")) => {
+                stream::first(&mut response.bytes).await?
+            }
+            None => {
+                let first = stream::first_untyped_sse(&mut response.bytes).await?;
+                response.headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                first
+            }
+            _ => return Err(Failure::protocol()),
+        };
         Ok((response, first))
     })
     .await

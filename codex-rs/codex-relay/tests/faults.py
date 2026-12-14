@@ -66,6 +66,8 @@ class Faults(LocalEndpoint):
         elif mode == 'limited':
             self.send_response(429)
             self.send_header('Retry-After', '8')
+        elif mode in ('untyped', 'untyped-json'):
+            self.send_response(200)
         elif mode == 'html':
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
@@ -74,6 +76,14 @@ class Faults(LocalEndpoint):
             self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Set-Cookie', 'fixture=value')
         self.end_headers()
+        if mode == 'untyped':
+            self.wfile.write(b'da')
+            self.wfile.flush()
+            self.wfile.write(END[2:])
+            return
+        if mode == 'untyped-json':
+            self.wfile.write(b'{}')
+            return
         if mode == 'slow':
             time.sleep(5)
             return
@@ -124,7 +134,8 @@ def check(endpoint, server):
                 raise AssertionError('truncated stream appeared complete')
             raw = response.read()
             if status == 200:
-                assert raw == FIRST + END
+                assert response.getheader('Content-Type') == 'text/event-stream'
+                assert raw == (END if mode == 'untyped' else FIRST + END)
             else:
                 assert json.loads(raw)['error']['code']
             return response.headers
@@ -152,6 +163,11 @@ def check(endpoint, server):
     send('unavailable-upstream', key='unavailable-upstream', status=503)
     send('empty', key='empty', status=502)
     send('html', key='html', status=502)
+    send('untyped-json', key='untyped-json', status=502)
+    send('untyped', key='untyped')
+    send([{'type': 'additional_tools', 'role': 'developer', 'tools': [
+              {'type': 'namespace', 'name': 'functions', 'tools': [{'type': 'function', 'name': 'read'}]}]},
+          {'role': 'user', 'content': 'verify'}], key='additional-tools')
     send('repeat', key='repeat')
     initial = server.seen[-1][1]['prompt_cache_key']
     send('repeat', key='repeat')

@@ -22,6 +22,21 @@ pub async fn first(bytes: &mut ByteStream) -> Result<Bytes> {
     Err(Failure::protocol())
 }
 
+// ChatGPT may omit Content-Type. Only accept a recognizable SSE prefix, even
+// when transport chunks split the field name. Replay every byte downstream.
+pub async fn first_untyped_sse(bytes: &mut ByteStream) -> Result<Bytes> {
+    const PREFIXES: [&[u8]; 3] = [b"event:", b"data:", b":"];
+    let mut chunk = first(bytes).await?;
+    while !PREFIXES.iter().any(|prefix| chunk.starts_with(prefix)) {
+        if !PREFIXES.iter().any(|prefix| prefix.starts_with(&chunk)) {
+            return Err(Failure::protocol());
+        }
+        let next = first(bytes).await?;
+        chunk = Bytes::from([chunk.as_ref(), next.as_ref()].concat());
+    }
+    Ok(chunk)
+}
+
 // Inspect complete SSE data records without re-encoding any bytes sent downstream.
 #[derive(Default)]
 struct Observer {
