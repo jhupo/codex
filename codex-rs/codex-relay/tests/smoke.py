@@ -6,7 +6,6 @@ import http.server
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -66,7 +65,7 @@ class Responses(http.server.BaseHTTPRequestHandler):
             time.sleep(5)
 
 
-def cli_test(binary, root, endpoint, server, direct):
+def cli_test(binary, root, endpoint, server, direct, cli_image):
     repo = root / 'repo'
     repo.mkdir()
     home = root / 'cli'
@@ -90,7 +89,17 @@ stream_max_retries = 0
     env = dict(os.environ, CODEX_HOME=str(home), RELAY_ACCESS_TOKEN=ACCESS,
                NO_PROXY='127.0.0.1,localhost', no_proxy='127.0.0.1,localhost')
     for turn, value in enumerate((2, 3)):
-        cmd = [binary, 'exec', '--sandbox', 'workspace-write', '--json']
+        if cli_image:
+            # The server disallows nested user namespaces. Docker restricts writes to the fixture.
+            cmd = ['docker', 'run', '--rm', '--read-only', '--cap-drop=ALL',
+                   '--security-opt=no-new-privileges', '--user', f'{os.getuid()}:{os.getgid()}',
+                   '--network=host', '--tmpfs', '/tmp:rw,nosuid,nodev',
+                   '-v', f'{repo}:/work:rw', '-v', f'{home}:/state:rw',
+                   '-v', f'{binary}:/opt/codex:ro', '-v', '/usr/bin/git:/usr/bin/git:ro', '-w', '/work',
+                   '-e', 'HOME=/state', '-e', 'CODEX_HOME=/state', '-e', 'RELAY_ACCESS_TOKEN',
+                   cli_image, '/opt/codex', 'exec', '--sandbox', 'danger-full-access', '--json']
+        else:
+            cmd = [binary, 'exec', '--sandbox', 'workspace-write', '--json']
         if turn:
             cmd.extend(['resume', '--last'])
         cmd.append(f'Read sample.txt, set value={value} and verify the diff.')
@@ -99,6 +108,7 @@ stream_max_retries = 0
         if result.returncode or sample.read_text() != f'value={value}\n':
             print('CLI exit', result.returncode, 'requests', len(server.requests))
             print(result.stderr[-750:], result.stdout[-1200:])
+            print([str(b['input'][-1].get('output', ''))[-220:] for _, b in server.requests])
             raise AssertionError('CLI file change failed')
         print('CLI turn', turn + 1, 'verified', sample.read_text().strip())
     assert len(server.requests) == 7
@@ -177,6 +187,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--cli', type=Path)
     parser.add_argument('--image')
+    parser.add_argument('--cli-image', help='Read-only Linux image with git and CLI runtime libraries')
     args = parser.parse_args()
     if not args.cli and not args.image:
         parser.error('Specify --cli or --image')
@@ -189,7 +200,7 @@ if __name__ == '__main__':
         target = container(args.image, root, server.server_port) if args.image else contextlib.nullcontext(f'http://127.0.0.1:{server.server_port}')
         with target as endpoint:
             if args.cli:
-                cli_test(args.cli.resolve(), root, endpoint, server, not args.image)
+                cli_test(args.cli.resolve(), root, endpoint, server, not args.image, args.cli_image)
             else:
                 smoke(endpoint, server)
         server.shutdown()
