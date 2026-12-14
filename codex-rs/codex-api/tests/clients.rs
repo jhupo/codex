@@ -595,6 +595,28 @@ async fn responses_retry_keeps_tool_results_and_redirect_omits_them() -> Result<
 }
 
 #[tokio::test]
+async fn raw_stream_preserves_sse_bytes_after_retry() -> Result<()> {
+    use futures::StreamExt;
+
+    let transport = FlakyTransport::new();
+    let mut provider = provider("openai");
+    provider.retry.max_attempts = 2;
+    let client = ResponsesClient::new(transport.clone(), provider, Arc::new(NoAuth));
+    let body = codex_client::EncodedJsonBody::encode(&serde_json::json!({"stream": true}))?;
+    let mut response = client
+        .stream_raw(body, HeaderMap::new(), Compression::None)
+        .await?;
+
+    assert_eq!(transport.attempts(), 2);
+    assert_eq!(response.status, StatusCode::OK);
+    let chunk = response.bytes.next().await.expect("expected SSE data")?;
+    assert!(chunk.starts_with(b"event: message\ndata: "));
+    assert!(chunk.ends_with(b"\n\n"));
+    assert!(response.bytes.next().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn streaming_client_retries_on_transport_error() -> Result<()> {
     let transport = FlakyTransport::new();
     let mut provider = provider("openai");

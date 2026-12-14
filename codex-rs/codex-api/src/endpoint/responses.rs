@@ -15,6 +15,7 @@ use codex_client::EncodedJsonBody;
 use codex_client::HttpTransport;
 use codex_client::RequestCompression;
 use codex_client::RequestTelemetry;
+use codex_client::StreamResponse;
 use codex_client::TransportError;
 use codex_protocol::models::ToolResultBody;
 use codex_protocol::protocol::SessionSource;
@@ -169,13 +170,29 @@ impl<T: HttpTransport> ResponsesClient<T> {
         compression: Compression,
         turn_state: Option<Arc<OnceLock<String>>>,
     ) -> Result<ResponseStream, ApiError> {
+        let stream_response = self.stream_raw(body, extra_headers, compression).await?;
+        Ok(spawn_response_stream(
+            stream_response,
+            self.session.provider().stream_idle_timeout,
+            self.sse_telemetry.clone(),
+            turn_state,
+        ))
+    }
+
+    /// Sends an encoded Responses request and returns the HTTP stream before SSE decoding.
+    /// The caller is responsible for consuming the stream and enforcing its idle timeout.
+    pub async fn stream_raw(
+        &self,
+        body: EncodedJsonBody,
+        extra_headers: HeaderMap,
+        compression: Compression,
+    ) -> Result<StreamResponse, ApiError> {
         let request_compression = match compression {
             Compression::None => RequestCompression::None,
             Compression::Zstd => RequestCompression::Zstd,
         };
 
-        let stream_response = self
-            .session
+        self.session
             .stream_encoded_json_with(
                 Method::POST,
                 "/responses",
@@ -189,13 +206,6 @@ impl<T: HttpTransport> ResponsesClient<T> {
                     req.compression = request_compression;
                 },
             )
-            .await?;
-
-        Ok(spawn_response_stream(
-            stream_response,
-            self.session.provider().stream_idle_timeout,
-            self.sse_telemetry.clone(),
-            turn_state,
-        ))
+            .await
     }
 }
