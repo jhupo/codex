@@ -169,12 +169,14 @@ def container(image, root, port, settings=()):
         cmd.extend(['-e', setting])
     cmd.append(image)
     cid = subprocess.check_output(cmd, text=True).strip()
+    completed = False
     try:
         for _ in range(50):
             logs = subprocess.check_output(['docker', 'logs', cid], stderr=subprocess.STDOUT, text=True)
             for line in logs.splitlines():
                 if line.startswith('{') and 'listening' in line:
                     yield 'http://' + json.loads(line)['listening']
+                    completed = True
                     return
             time.sleep(.2)
         raise RuntimeError('Relay startup failed: ' + logs[-500:])
@@ -185,7 +187,9 @@ def container(image, root, port, settings=()):
         assert PROJECT not in logs and ACCESS not in logs
         records = [json.loads(line) for line in logs.splitlines() if line.startswith('{')]
         transfers = [r for r in records if r.get('status') == 200]
-        if settings:
+        if not completed:
+            print(logs[-1200:])
+        elif settings:
             assert sum(r.get('event') == 'key_reloaded' for r in records) == 2
             assert all(r.get('upstream_attempts', 0) <= 2 for r in records)
         elif len(transfers) > 1:

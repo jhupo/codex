@@ -177,6 +177,7 @@ impl Store {
                 });
                 let same_turn = match (turn, old.turn) {
                     (Some(a), Some(b)) => a == b,
+                    (Some(_), None) if !extends && has_user => false,
                     _ if semantic == old.semantic => old.interrupted,
                     _ if extends && has_user => false,
                     _ if extends && has_tool => true,
