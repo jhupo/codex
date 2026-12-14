@@ -63,10 +63,19 @@ pub async fn responses(State(app): State<Arc<App>>, req: Request) -> Response {
     )
     .await
     .unwrap_or_else(|_| Err(Failure::timeout()));
-    let mut response=result.unwrap_or_else(|err|{
-        let code=err.code;
-        let response=err.response(&id);
-        println!("{}",json!({"request_id":id,"status":response.status().as_u16(),"end_reason":code,"upstream_attempts":attempts,"duration_ms":start.elapsed().as_millis()}));
+    let mut response = result.unwrap_or_else(|err| {
+        let code = err.code;
+        let response = err.response(&id);
+        println!(
+            "{}",
+            json!({
+                "request_id": id,
+                "status": response.status().as_u16(),
+                "end_reason": code,
+                "upstream_attempts": attempts,
+                "duration_ms": start.elapsed().as_millis(),
+            })
+        );
         response
     });
     if let Ok(value) = HeaderValue::from_str(&id) {

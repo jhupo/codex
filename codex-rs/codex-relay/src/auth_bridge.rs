@@ -3,7 +3,7 @@ use codex_api::{AuthError, AuthProvider};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
 
 use crate::config::Config;
@@ -38,6 +38,7 @@ struct State {
 
 pub struct Credentials {
     state: Mutex<State>,
+    reload: Semaphore,
     path: PathBuf,
     cooldown: Duration,
     access_hash: blake3::Hash,
@@ -53,6 +54,7 @@ impl Credentials {
             .ok_or_else(|| anyhow::anyhow!("invalid project key file"))?;
         anyhow::ensure!(access != header, "relay and project keys must differ");
         Ok(Self {
+            reload: Semaphore::new(1),
             state: Mutex::new(State {
                 key: Arc::new(Snapshot { header, version: 1 }),
                 failed: None,
@@ -80,20 +82,30 @@ impl Credentials {
         }))
     }
     pub async fn rejected(&self, version: u64, retry: bool) -> Option<Arc<Snapshot>> {
+        // Only the first rejection of a generation reads the file. Readers never wait on disk I/O.
+        let _permit = self.reload.acquire().await.ok()?;
+        let current = self.current().await?;
+        if current.version != version {
+            return retry.then_some(current);
+        }
+        let replacement = if retry {
+            self.replacement(&current).await
+        } else {
+            None
+        };
         let mut state = self.state.lock().await;
-        if state.failed.is_some() {
-            return None;
-        }
-        if state.key.version != version {
-            return retry.then(|| state.key.clone());
-        }
-        if retry && let Some(new) = self.replacement(&state.key).await {
+        if let Some(new) = replacement {
             state.key = new.clone();
+            println!(
+                "{}",
+                serde_json::json!({"event":"key_reloaded", "version":new.version})
+            );
             return Some(new);
         }
         state.failed = Some(Instant::now());
         None
     }
+
     // A single background task probes a changed key. Readiness itself never sends API calls.
     pub async fn recover(&self, client: &reqwest::Client, base: &str) {
         let key = {
@@ -112,6 +124,9 @@ impl Credentials {
             .header(AUTHORIZATION, new.header.clone())
             .send()
             .await;
+        let Ok(_permit) = self.reload.acquire().await else {
+            return;
+        };
         let mut state = self.state.lock().await;
         if state.key.version == key.version && result.is_ok_and(|r| r.status().is_success()) {
             state.key = new;

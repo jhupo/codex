@@ -153,7 +153,7 @@ def smoke(endpoint, server):
 
 
 @contextlib.contextmanager
-def container(image, root, port):
+def container(image, root, port, settings=()):
     secrets = root / 'secrets'
     secrets.mkdir(mode=0o755)
     secrets.chmod(0o755)
@@ -164,7 +164,10 @@ def container(image, root, port):
     cmd = ['docker', 'run', '-d', '--read-only', '--network=host', '-v', f'{secrets}:/keys:ro',
            '-e', 'RELAY_ACCESS_TOKEN_FILE=/keys/access', '-e', 'UPSTREAM_API_KEY_FILE=/keys/project',
            '-e', 'LISTEN_ADDR=127.0.0.1:0', '-e', 'ALLOWED_MODELS=' + MODEL,
-           '-e', f'UPSTREAM_BASE_URL=http://127.0.0.1:{port}/v1', image]
+           '-e', f'UPSTREAM_BASE_URL=http://127.0.0.1:{port}/v1']
+    for setting in settings:
+        cmd.extend(['-e', setting])
+    cmd.append(image)
     cid = subprocess.check_output(cmd, text=True).strip()
     try:
         for _ in range(50):
@@ -180,7 +183,16 @@ def container(image, root, port):
         logs = subprocess.check_output(['docker', 'logs', cid], stderr=subprocess.STDOUT, text=True)
         subprocess.run(['docker', 'rm', cid], check=True, stdout=subprocess.DEVNULL)
         assert PROJECT not in logs and ACCESS not in logs
-        print(logs[-3200:])
+        records = [json.loads(line) for line in logs.splitlines() if line.startswith('{')]
+        transfers = [r for r in records if r.get('status') == 200]
+        if settings:
+            assert sum(r.get('event') == 'key_reloaded' for r in records) == 2
+            assert all(r.get('upstream_attempts', 0) <= 2 for r in records)
+        elif len(transfers) > 1:
+            assert [r['turn_generation'] for r in transfers] == [1] * 4 + [2] * 3
+            assert len({r['session'] for r in transfers}) == 1
+            assert all(r['end_reason'] == 'completed' for r in transfers)
+            print('PASS: single session, expected turn generations and terminal events')
 
 
 if __name__ == '__main__':

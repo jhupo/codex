@@ -1,0 +1,204 @@
+"""Run bounded error, lease, and key rotation checks against the packaged relay."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+from http.client import HTTPConnection, IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+
+from smoke import ACCESS, MODEL, PROJECT, container
+
+
+END = b'data: {"type":"response.completed","response":{"id":"resp_test"}}\r\n\r\n'
+FIRST = b': comment\r\n\r\ndata: {"type":"response.created"}\n\n'
+
+
+class Fixture(ThreadingHTTPServer):
+    request_queue_size = 64
+
+    def __init__(self, root):
+        super().__init__(('127.0.0.1', 0), Faults)
+        self.key_file = root / 'secrets' / 'project'
+        self.seen = []
+        self.barrier = threading.Barrier(32, action=lambda: self.rotate('second'), timeout=10)
+        self.paused = threading.Event()
+        self.release = threading.Event()
+        self.cancelled = threading.Event()
+        self.probes = 0
+
+    def rotate(self, name):
+        tmp = self.key_file.with_suffix('.new')
+        tmp.write_text(name)
+        tmp.chmod(0o444)
+        tmp.replace(self.key_file)
+
+
+class Faults(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.server.probes += 1
+        ok = self.path == '/v1/models' and self.headers['Authorization'] == 'Bearer recovered'
+        self.send_response(200 if ok else 401)
+        self.end_headers()
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        auth = self.headers['Authorization']
+        self.server.seen.append((auth, body))
+        mode = body['input'][-1].get('content')
+        if mode == 'rotate' and auth == 'Bearer ' + PROJECT:
+            self.server.barrier.wait()
+            self.send_response(401)
+        elif mode == 'invalid':
+            self.server.rotate('third')
+            self.send_response(401)
+            self.send_header('Retry-After', '2')
+        elif mode == 'limited':
+            self.send_response(429)
+            self.send_header('Retry-After', '8')
+        elif mode == 'html':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+        else:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Set-Cookie', 'fixture=value')
+        self.end_headers()
+        if mode == 'slow':
+            time.sleep(2)
+            return
+        if mode in ('empty', 'html', 'invalid', 'limited') or (mode == 'rotate' and auth != 'Bearer second'):
+            return
+        if mode == 'pause':
+            self.server.paused.set()
+            self.server.release.wait(3)
+        if mode == 'cancel':
+            try:
+                for _ in range(60):
+                    self.wfile.write(FIRST)
+                    time.sleep(.05)
+            except (BrokenPipeError, ConnectionResetError):
+                self.server.cancelled.set()
+            return
+        if mode == 'broken':
+            self.wfile.write(FIRST)
+            time.sleep(1.6)
+            return
+        self.wfile.write(FIRST + END)
+
+
+def check(endpoint, server):
+    url = urlsplit(endpoint)
+
+    def send(mode, key='test', turn=None, extra=None, status=200, override=None):
+        headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ACCESS,
+                   'X-Relay-Session-Key': key}
+        if turn:
+            headers['x-codex-turn-metadata'] = json.dumps({'turn_id': turn})
+        headers.update(override or {})
+        payload = json.dumps(dict(model=MODEL, input=mode, **(extra or {})))
+        with contextlib.closing(HTTPConnection(url.hostname, url.port, timeout=15)) as conn:
+            conn.request('POST', '/v1/responses', body=payload, headers=headers)
+            response = conn.getresponse()
+            assert response.status == status, (mode, response.status, status, response.read()[:300])
+            assert response.getheader('X-Request-ID') and not response.getheader('Set-Cookie')
+            if mode == 'cancel':
+                assert response.readline().startswith(b': comment')
+                response.close()
+                return
+            if mode == 'broken':
+                try:
+                    response.read()
+                except IncompleteRead:
+                    return
+                raise AssertionError('truncated stream appeared complete')
+            raw = response.read()
+            if status == 200:
+                assert raw == FIRST + END
+            else:
+                assert json.loads(raw)['error']['code']
+            return response.headers
+
+    def ready():
+        with contextlib.closing(HTTPConnection(url.hostname, url.port, timeout=3)) as conn:
+            conn.request('GET', '/readyz')
+            return conn.getresponse().status
+
+    send('auth', status=401, override={'Authorization': 'Bearer wrong'})
+    send('compression', status=415, override={'Content-Encoding': 'gzip'})
+    send('size' * 1500, status=413)
+    send('blocked-word', status=400)
+    send('unknown', extra={'previous_response_id': 'resp_other'}, status=400)
+    send([{'type': 'function_call_output', 'call_id': 'unknown', 'output': 'ok'}], status=400)
+    assert not server.seen
+    send([{'role': 'developer', 'content': 'original'},
+          {'type': 'reasoning', 'encrypted_content': 'blocked-word', 'summary': []},
+          {'role': 'user', 'content': '/fixture/home/a'}], extra={'stream': False, 'store': True})
+    data = server.seen[-1][1]
+    assert data['stream'] and not data['store'] and 'instructions' not in data
+    assert data['input'][1]['encrypted_content'] == 'blocked-word'
+    assert data['input'][-1]['content'] == '<home>/a'
+    print('PASS: access, encoding, size, policy, instructions, opaque content, tool history')
+    send('empty', key='empty', status=502)
+    send('html', key='html', status=502)
+    send('slow', key='slow', status=504)
+    send('broken', key='broken')
+    send('cancel', key='cancel')
+    assert server.cancelled.wait(2)
+    send('again', key='cancel', turn='next')
+    limited = send('limited', key='limits', status=429)
+    assert limited['Retry-After'] == '8' and limited['X-Relay-Account-Health'] == 'rate_limited'
+    print('PASS: empty body, non-SSE, first byte timeout, idle timeout, cancellation, 429')
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        active = pool.submit(send, 'pause', 'same', 'a')
+        assert server.paused.wait(3)
+        send('busy', key='same', turn='a', status=409)
+        server.release.set()
+        active.result()
+        send('new', key='same', turn='b')
+        send('stale', key='same', turn='a', status=409)
+        send('next', key='same', turn='b')
+        start = len(server.seen)
+        list(pool.map(lambda i: send('rotate', key=f'rotate-{i}'), range(32)))
+        calls = server.seen[start:]
+        assert len(calls) == 64
+        assert sum(h == 'Bearer second' for h, _ in calls) == 32
+        assert len({body['prompt_cache_key'] for _, body in calls}) == 32
+    print('PASS: session exclusion, stale turn rollback, 32 concurrent 401s and 32 retries')
+    failure = send('invalid', key='invalid', status=502)
+    assert failure['X-Relay-Account-Health'] == 'auth_invalid' and failure['Retry-After'] == '2'
+    assert ready() == 503
+    count = len(server.seen)
+    send('unavailable', key='unavailable', status=503)
+    assert len(server.seen) == count
+    server.rotate('recovered')
+    for _ in range(40):
+        if ready() == 200:
+            break
+        time.sleep(.1)
+    assert ready() == 200 and server.probes == 1
+    send('recovered', key='recovered')
+    assert server.seen[-1][0] == 'Bearer recovered'
+    print('PASS: second 401, unhealthy readiness, changed-key probe and recovery')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--image', required=True)
+    args = parser.parse_args()
+    settings = ['MAX_IN_FLIGHT=36', 'MAX_BODY_BYTES=4096', 'DEFAULT_INSTRUCTIONS=default',
+                'FIRST_BYTE_TIMEOUT_SECS=1', 'STREAM_IDLE_SECS=1', 'RELOAD_COOLDOWN_SECS=1',
+                'BLOCKED_TERMS=blocked-word', 'REDACT_PATH_PREFIXES=/fixture/home']
+    with tempfile.TemporaryDirectory() as directory, Fixture(Path(directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with container(args.image, Path(directory), server.server_port, settings) as endpoint:
+            check(endpoint, server)
+        server.shutdown()

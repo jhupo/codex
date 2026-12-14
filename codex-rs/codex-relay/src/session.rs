@@ -64,7 +64,7 @@ impl Store {
     fn lock(&self) -> MutexGuard<'_, HashMap<Digest, Entry>> {
         self.entries
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     fn hash(&self, data: &[u8]) -> Digest {
         blake3::keyed_hash(&self.secret, data)

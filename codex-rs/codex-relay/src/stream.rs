@@ -142,8 +142,8 @@ impl Transfer {
                 }
             };
             let reason = tokio::select! {
-                _=tx.closed()=>"disconnected",
-                result=timeout_at(self.deadline,pump)=>result.unwrap_or("total_timeout"),
+                _ = tx.closed() => "disconnected",
+                result = timeout_at(self.deadline, pump) => result.unwrap_or("total_timeout"),
             };
             let reason = if reason == "disconnected" {
                 terminal.unwrap_or(reason)
@@ -158,11 +158,13 @@ impl Transfer {
             }
             println!(
                 "{}",
-                json!({"request_id":self.id,"status":200,"session":self.lease.session,
-                "turn_generation":self.lease.generation,"transition":self.lease.transition,
-                "state_present":self.state_present,"upstream_attempts":self.attempts,
-                "first_byte_ms":first_ms,"duration_ms":self.start.elapsed().as_millis(),
-                "bytes_out":bytes_out,"end_reason":reason})
+                json!({
+                    "request_id": self.id, "status": 200, "session": self.lease.session,
+                    "turn_generation": self.lease.generation, "transition": self.lease.transition,
+                    "state_present": self.state_present, "upstream_attempts": self.attempts,
+                    "first_byte_ms": first_ms, "duration_ms": self.start.elapsed().as_millis(),
+                    "bytes_out": bytes_out, "end_reason": reason,
+                })
             );
         });
         Body::from_stream(ReceiverStream::new(rx))
