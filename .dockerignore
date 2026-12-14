@@ -1,0 +1,21 @@
+.git
+.github
+.vscode
+.idea
+docs
+*.md
+codex-cli
+sdk
+scripts
+**/node_modules
+**/snapshots
+**/fixtures
+**/*.snap
+
+# Keep only the relay executable from Cargo build outputs.
+**/target
+!codex-rs/target
+codex-rs/target/*
+!codex-rs/target/release
+codex-rs/target/release/*
+!codex-rs/target/release/codex-relay

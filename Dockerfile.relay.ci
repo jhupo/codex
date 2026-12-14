@@ -1,0 +1,6 @@
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY codex-rs/target/release/codex-relay /usr/local/bin/codex-relay
+ENV LISTEN_ADDR=0.0.0.0:9000 \
+    CODEX_HOME=/data/codex
+EXPOSE 9000
+ENTRYPOINT ["/usr/local/bin/codex-relay"]

@@ -1,0 +1,66 @@
+name: Build codex-relay
+
+on:
+  push:
+    branches: [feat/codex-relay]
+    paths:
+      - codex-rs/Cargo.toml
+      - codex-rs/Cargo.lock
+      - codex-rs/rust-toolchain.toml
+      - codex-rs/codex-api/**
+      - codex-rs/codex-relay/**
+      - Dockerfile.relay.ci
+      - .dockerignore
+      - .github/workflows/codex-relay.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/codex-relay
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the workspace Rust toolchain
+        working-directory: codex-rs
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: codex-rs -> target
+
+      # Cargo resolves the workspace's V8 patch even for a dependency-free binary.
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+      - run: python3 .github/scripts/prebuilt_v8_source.py
+
+      - name: Test and build codex-relay
+        working-directory: codex-rs
+        run: |
+          cargo test --locked -p codex-relay
+          cargo build --locked --release -p codex-relay
+          strip target/release/codex-relay
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.relay.ci
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}

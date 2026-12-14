@@ -162,6 +162,7 @@ members = [
     "utils/template",
     "codex-client",
     "codex-api",
+    "codex-relay",
     "state",
     "statsig",
     "terminal-detection",
