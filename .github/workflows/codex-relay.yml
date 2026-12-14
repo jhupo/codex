@@ -8,11 +8,21 @@ on:
       - codex-rs/Cargo.lock
       - codex-rs/rust-toolchain.toml
       - codex-rs/codex-api/**
+      - codex-rs/codex-client/**
+      - codex-rs/http-client/**
+      - codex-rs/protocol/**
+      - codex-rs/utils/rustls-provider/**
+      - .github/actions/setup-rusty-v8/**
+      - .github/scripts/prebuilt_v8_source.py
       - codex-rs/codex-relay/**
       - Dockerfile.relay.ci
       - .dockerignore
       - .github/workflows/codex-relay.yml
   workflow_dispatch:
+
+concurrency:
+  group: codex-relay-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -20,9 +30,13 @@ permissions:
 
 jobs:
   build-and-push:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/codex-relay
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
       - uses: actions/checkout@v4
@@ -46,9 +60,15 @@ jobs:
       - name: Test and build codex-relay
         working-directory: codex-rs
         run: |
+          cargo test --locked -p codex-api --test clients
           cargo test --locked -p codex-relay
           cargo build --locked --release -p codex-relay
           strip target/release/codex-relay
+
+      - name: Smoke test the final image before publishing
+        run: |
+          docker build --file Dockerfile.relay.ci --tag "$IMAGE:$GITHUB_SHA" .
+          python3 codex-rs/codex-relay/tests/smoke.py --image "$IMAGE:$GITHUB_SHA"
 
       - uses: docker/login-action@v3
         with:
@@ -56,11 +76,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.relay.ci
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.sha }}
+      - name: Publish the tested image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/feat/codex-relay" --jq .sha)
+          if [[ "$GITHUB_REF" == refs/heads/feat/codex-relay && "$head" == "$GITHUB_SHA" ]]; then
+            docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
