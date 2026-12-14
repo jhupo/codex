@@ -44,6 +44,10 @@ class LocalEndpoint(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         with self.server.tls.wrap_socket(self.connection, server_side=True) as stream:
             type(self)(stream, self.client_address, self.server)
+            # Send TLS close_notify for EOF-delimited SSE bodies.
+            with contextlib.suppress(OSError):
+                stream.settimeout(1)
+                stream.unwrap().close()
         self.close_connection = True
 
 
