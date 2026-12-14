@@ -1,12 +1,12 @@
 # codex-relay 单容器设计与验收方案
 
-版本 1.1 · 2026-12-14 · 代码基线 `feat/codex-relay@42e7c8e` · 已纳入设计评审，待实现与验收
+版本 1.2 · 2026-12-14 · 代码基线 `feat/codex-relay@42e7c8e` · 已核对源码归属，Relay 业务待实现与验收
 
 ## 1. 交付目标与现状
 
 让 Windows 原版 Codex CLI 通过一个 Rust 容器访问正式授权的 Responses API。Windows 负责读取工作区、请求审批、执行工具和回传结果。Relay 只处理 HTTP 请求、流式响应和会话关联。第一版采用单实例、单上游项目、HTTP SSE，暂缓 `codex-router`、多账户调度和 WebSocket。
 
-先用模拟服务确认 Windows 原版 CLI 发出的请求，再验证首个 SSE 事件能否在上游结束前到达 Windows。 现有 `stream_raw` 已通过模拟传输测试。当前镜像执行空 `main()` 后退出，尚无可调用的 HTTP 服务。
+先用模拟服务确认 Windows 原版 CLI 发出的请求，再验证首个 SSE 事件能否在上游结束前到达 Windows。现有 `stream_raw` 已通过模拟传输测试。当前镜像执行空 `main()` 后退出，尚无可调用的 HTTP 服务。
 
 | 能力 | 基线证据 | 下一项验收 |
 |---|---|---|
@@ -19,19 +19,53 @@
 
 ## 2. 源码复用与调用边界
 
-每次改动先定位现有入口、调用方和测试。新代码集中在 `codex-rs/codex-relay/src/`。涉及共享库的改动单独提交并补调用方回归测试。
+以分叉点 `9b2441946e` 为原生基线。运行 `git diff --stat 9b2441946e..42e7c8e` 可复核 Fork 的代码改动。其后的 `673136428b` 和 `3f810d4244` 只修改了本设计文档。开发前先检查下表的现有入口、调用方和测试。共享库改动单独提交，并补调用方回归测试。
 
-| 现有代码 | 复用点 |
-|---|---|
-| [Relay 入口](../codex-rs/codex-relay/src/main.rs) 与 [依赖清单](../codex-rs/codex-relay/Cargo.toml) | 注册配置、共享客户端、Axum 路由、退出信号。依赖版本优先继承 Workspace |
-| [已有 Responses 代理](../codex-rs/responses-api-proxy/src/lib.rs#L234) | 复用精确路由、头过滤、长连接的行为用例。现有代理使用 `tiny_http` 和 `reqwest::blocking`，Relay 用 Axum 和异步传输管理取消与背压 |
-| [原生请求结构](../codex-rs/codex-api/src/common.rs#L410) 与 [输入类型](../codex-rs/protocol/src/models.rs) | 按字段对照 `ResponsesApiRequest`。内部消息优先复用 `ResponseItem`，用序列化样本检查信息损失 |
-| [ResponsesClient](../codex-rs/codex-api/src/endpoint/responses.rs) | `stream_raw(EncodedJsonBody, HeaderMap, Compression)` 返回 `StreamResponse`，现有 `stream_encoded` 也调用它 |
-| [EndpointSession](../codex-rs/codex-api/src/endpoint/session.rs) | `stream_encoded_json_with` 准备请求，按 Provider 策略调度重试，每次分发调用 `apply_auth` 和 `transport.stream` |
-| [认证接口](../codex-rs/codex-api/src/auth.rs) 与 [Provider](../codex-rs/codex-client/src/provider.rs) | 复用 `AuthProvider`、固定上游地址、请求策略和 `stream_idle_timeout` |
-| [请求头助手](../codex-rs/codex-api/src/requests/headers.rs) | `build_session_headers` 使用 `session-id` 和 `thread-id`。仅在目标 Provider 明确支持时发送 |
-| [原生 SSE 处理](../codex-rs/codex-api/src/sse/responses.rs) 与 [客户端测试](../codex-rs/codex-api/tests/clients.rs) | 参考超时、错误与模拟传输。原始流路径自行承担空闲超时和取消 |
-| [CLI Provider 配置](../codex-rs/model-provider-info/src/lib.rs) | 实测 Windows 客户端所用版本的 `base_url`、`env_key`、`wire_api` 和传输开关 |
+### 2.1 Codex 原生能力
+
+| 能力 | 源码入口 | 由谁负责 |
+|---|---|---|
+| 登录与 OAuth 恢复 | [浏览器登录](../codex-rs/cli/src/login.rs#L298)、[设备码登录](../codex-rs/cli/src/login.rs#L443)、[状态查询](../codex-rs/cli/src/login.rs#L567)、[AuthManager](../codex-rs/login/src/auth/manager.rs#L2289) | 原生 CLI 管理登录、持久化、刷新互斥与[条件刷新](../codex-rs/login/src/auth/manager.rs#L3577)。Relay 的项目密钥轮换见第 6 节 |
+| 请求与工具循环 | [请求构造](../codex-rs/core/src/client.rs#L1362)、[ToolRouter](../codex-rs/core/src/tools/router.rs#L296)、[ToolOrchestrator](../codex-rs/core/src/tools/orchestrator.rs#L112) | Windows CLI 组装指令和历史，按本地策略审批、执行命令、修改文件并回传工具结果 |
+| 线程、轮次与缓存 | [会话对象](../codex-rs/core/src/client.rs#L882)、[轮次元数据](../codex-rs/core/src/responses_metadata.rs#L457)、[缓存用量解析](../codex-rs/codex-api/src/sse/responses.rs#L136) | CLI 维护当前轮次、历史和缓存键，解析 `cached_tokens`。M0 验证目标版本实际发送的标识 |
+| 客户端配置与请求头 | [Provider 配置](../codex-rs/model-provider-info/src/lib.rs)、[build_session_headers](../codex-rs/codex-api/src/requests/headers.rs#L27) | CLI 支持自定义 Provider。原生助手构造 `session-id` 和 `thread-id`，Relay 按上游契约选择允许的头 |
+| 上游 HTTP 传输 | [ResponsesClient](../codex-rs/codex-api/src/endpoint/responses.rs#L48)、[EndpointSession](../codex-rs/codex-api/src/endpoint/session.rs#L125)、[ReqwestTransport](../codex-rs/http-client/src/transport.rs#L58) | Relay 通过公开客户端复用请求编码、认证、连接池和重试策略。`EndpointSession` 属于库内部调用链 |
+| 认证接口 | [AuthProvider](../codex-rs/codex-api/src/auth.rs#L34)、[BearerAuthProvider](../codex-rs/model-provider/src/lib.rs#L39)、[Provider](../codex-rs/codex-client/src/provider.rs) | 优先复用现有 Bearer 实现。引入 `codex-model-provider` 时核对其 [codex-login 依赖](../codex-rs/model-provider/Cargo.toml#L25) 与构建成本 |
+
+### 2.2 Fork 已添加的能力
+
+| 已合入的改动 | 已覆盖的范围 | 还需验证 |
+|---|---|---|
+| `b58f511a5f` 注册 [codex-relay](../codex-rs/codex-relay/Cargo.toml) | Workspace、锁文件和[空入口](../codex-rs/codex-relay/src/main.rs) | 服务启动、路由和退出流程。独立设备登录入口已在 `42e7c8e` 回退 |
+| `b58f511a5f` 新增[独立工作流](../.github/workflows/codex-relay.yml)、[镜像定义](../Dockerfile.relay.ci) 和[构建忽略规则](../.dockerignore) | 空壳编译、缓存和 GHCR 发布 | 第 9 节的共享库回归、最终镜像冒烟和发布条件 |
+| `479da04f3d` 新增 [stream_raw](../codex-rs/codex-api/src/endpoint/responses.rs#L184) 和[回归测试](../codex-rs/codex-api/tests/clients.rs#L598) | 把原生 [StreamResponse](../codex-rs/http-client/src/transport.rs#L31) 在 SSE 解码前返回给调用方，模拟重试后验证原始字节 | 下游首块时序、真实 API、断连取消和多轮工具续传 |
+
+### 2.3 需要适配的原生实现
+
+| 原生实现 | 复用边界 | Relay 要补的部分 |
+|---|---|---|
+| [responses-api-proxy](../codex-rs/responses-api-proxy/src/lib.rs#L234) | 已有精确路由和流式响应，使用 `tiny_http` 和 `reqwest::blocking`。它完整读取请求体，转发大部分请求头 | 对照其路由与长连接行为，用 Axum 实现有大小限制的入站读取、双向头白名单和取消处理 |
+| [ResponsesApiRequest](../codex-rs/codex-api/src/common.rs#L409) 与 [ResponseItem](../codex-rs/protocol/src/models.rs#L1145) | 前者只派生 `Serialize`，后者支持 `Deserialize` | 用 `RelayRequest` 解析外层字段。逐类验证内部消息往返序列化是否无损，规则见第 5.1 节 |
+| [原生事件流](../codex-rs/codex-api/src/sse/responses.rs#L41) 与 [sse_stream](../codex-rs/codex-client/src/sse.rs#L12) | 原生路径消费字节，输出类型化事件或 `data:` 文本。`stream_raw` 在该步骤之前返回 | 保留原始字节，旁路观察终止事件。自行处理首块、超时、取消和租约释放，见第 4 节 |
+| [模拟服务](../codex-rs/core/tests/common/responses.rs#L1271)、[连续 SSE 样本](../codex-rs/core/tests/common/responses.rs#L1643) 和[模拟传输](../codex-rs/codex-api/tests/clients.rs#L87) | `core_test_support` [直接依赖 codex-core](../codex-rs/core/tests/common/Cargo.toml#L24)，`RecordingTransport` 位于独立测试文件内 | 优先复用合成事件格式与断言。Relay 的轻量测试补充分块屏障、延迟 EOF、取消和故障计数 |
+
+### 2.4 Relay 待开发模块
+
+以下为 `codex-rs/codex-relay/src/` 下的目标文件。当前只有空的 `main.rs`。阶段编号对应第 9 节的验收计划。
+
+| 文件 | 需要新增或接入的职责 | 阶段 |
+|---|---|---|
+| `main.rs`、`config.rs` | 启动 Axum，校验配置，初始化共享客户端与并发许可，提供 `/healthz`、`/readyz` 和停机排空 | M1、M6 |
+| `handler.rs`、`error.rs` | 下游认证、体积限制、路由、请求编排、错误映射、健康标记和匿名指标 | M1、M4 |
+| `upstream.rs` | 配置固定 Provider，复用 `ResponsesClient::stream_raw`，约束上游发送次数 | M1、M4 |
+| `stream.rs` | 预读并回放首块，按背压转发，区分终止事件与 EOF，释放传输许可及会话租约 | M1、M3 |
+| `extractor.rs` | 字段和模型白名单、指令兼容、工具历史校验、敏感词与路径策略 | M2 |
+| `session.rs` | 按调用方和线程关联独立 HTTP 请求，管理轮次、重试、过期、冲突与迟到响应 | M3 |
+| `auth_bridge.rs` | 接入项目 API 认证，管理密钥快照、轮换、并发重载、失败冷却和恢复探测 | M1、M4 |
+
+M0 先固定合成协议样本，M5 由 Windows 原版 CLI 验证真实工具闭环。两阶段的交付物是样本和验证记录。M6 还需补充独立工作流的镜像验证步骤。
+
+### 2.5 目标调用链
 
 ```mermaid
 sequenceDiagram
