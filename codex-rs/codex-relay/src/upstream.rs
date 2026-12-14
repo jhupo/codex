@@ -19,20 +19,17 @@ pub struct Upstream {
 impl Upstream {
     pub async fn new(config: &Config) -> anyhow::Result<Self> {
         let credentials = Arc::new(Credentials::new(config).await?);
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(config.connect)
             .redirect(reqwest::redirect::Policy::none());
-        if config.base.starts_with("http://") {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build()?;
-        let transport = ReqwestTransport::new(client.clone());
+        let client = codex_http_client::build_reqwest_client_with_custom_ca(builder)?;
+        let transport = ReqwestTransport::new(client);
         let provider = Provider {
             name: "relay".into(),
-            base_url: config.base.clone(),
+            base_url: codex_model_provider::CHATGPT_CODEX_BASE_URL.into(),
             query_params: None,
-            headers: HeaderMap::new(),
+            headers: codex_login::default_client::default_headers(),
             retry: RetryConfig {
                 max_attempts: 0,
                 base_delay: Duration::ZERO,
@@ -42,18 +39,6 @@ impl Upstream {
             },
             stream_idle_timeout: config.idle,
         };
-        let keys = Arc::downgrade(&credentials);
-        let base = config.base.clone();
-        let cooldown = config.cooldown;
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(cooldown).await;
-                let Some(keys) = keys.upgrade() else {
-                    break;
-                };
-                keys.recover(&client, &base).await;
-            }
-        });
         Ok(Self {
             transport,
             provider,
@@ -64,6 +49,7 @@ impl Upstream {
     pub async fn send(
         &self,
         mut body: EncodedJsonBody,
+        headers: HeaderMap,
         attempts: &mut u8,
     ) -> Result<StreamResponse> {
         body.omit_from_logs();
@@ -74,10 +60,13 @@ impl Upstream {
             .ok_or_else(Failure::unavailable)?;
         loop {
             *attempts += 1;
-            let client =
-                ResponsesClient::new(self.transport.clone(), self.provider.clone(), key.clone());
+            let client = ResponsesClient::new(
+                self.transport.clone(),
+                self.provider.clone(),
+                key.provider.clone(),
+            );
             let result = client
-                .stream_raw(body.clone(), HeaderMap::new(), Compression::None)
+                .stream_raw(body.clone(), headers.clone(), Compression::None)
                 .await;
             let (status, headers) = match result {
                 Ok(response) if response.status == StatusCode::OK => return Ok(response),
@@ -89,11 +78,15 @@ impl Upstream {
                 Err(ApiError::Transport(TransportError::Timeout)) => return Err(Failure::timeout()),
                 Err(_) => return Err(Failure::protocol()),
             };
-            if status == StatusCode::UNAUTHORIZED
-                && let Some(next) = self.credentials.rejected(key.version, *attempts == 1).await
-            {
-                key = next;
-                continue;
+            if status == StatusCode::UNAUTHORIZED {
+                let credentials = self.credentials.clone();
+                let retry = *attempts == 1;
+                // Finish persisting a rotated grant even if the client disconnects.
+                let recovery = tokio::spawn(async move { credentials.rejected(key, retry).await });
+                if let Ok(Some(next)) = recovery.await {
+                    key = next;
+                    continue;
+                }
             }
             return Err(Failure::upstream(status, &headers));
         }

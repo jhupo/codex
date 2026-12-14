@@ -36,11 +36,10 @@ pub struct App {
 
 pub async fn ready(State(app): State<Arc<App>>) -> Response {
     let ready = !app.draining.load(Ordering::Acquire)
-        && app.upstream.credentials.current().await.is_some()
+        && app.upstream.credentials.ready().await
         && read_key(&app.config.access)
             .await
-            .is_some_and(|v| app.upstream.credentials.accepts(&v))
-        && read_key(&app.config.project).await.is_some();
+            .is_some_and(|v| app.upstream.credentials.accepts(&v));
     if ready {
         Json(json!({"status":"ready"})).into_response()
     } else {
@@ -142,7 +141,10 @@ async fn handle(
     request.prompt_cache_key = Some(lease.session.to_string());
     let encoded = EncodedJsonBody::encode(&request).map_err(|_| Failure::invalid())?;
     let (response, first) = timeout_at(deadline.min(Instant::now() + cfg.first), async {
-        let mut response = app.upstream.send(encoded, attempts).await?;
+        let mut response = app
+            .upstream
+            .send(encoded, lease.upstream_headers(), attempts)
+            .await?;
         if !response
             .headers
             .get(header::CONTENT_TYPE)
@@ -156,6 +158,7 @@ async fn handle(
     })
     .await
     .map_err(|_| Failure::timeout())??;
+    lease.capture_state(&response.headers);
     lease.committed = true;
     let transfer = Transfer {
         id: id.to_owned(),

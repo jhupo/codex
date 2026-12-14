@@ -2,7 +2,7 @@ use crate::{
     error::{Failure, Result},
     extractor::{RelayRequest, single},
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,6 +23,7 @@ struct History {
     prefix: Digest,
     semantic: Digest,
     interrupted: bool,
+    turn_state: Option<HeaderValue>,
 }
 
 struct Entry {
@@ -151,6 +152,7 @@ impl Store {
             prefix,
             semantic,
             interrupted: false,
+            turn_state: None,
         };
         if let Some(old) = previous {
             if thread.is_some() && old.thread.is_some() && thread != old.thread {
@@ -189,6 +191,7 @@ impl Store {
                 next.previous = old.previous;
                 if same_turn {
                     next.turn = turn.or(old.turn);
+                    next.turn_state = old.turn_state;
                     lease.transition = if old.interrupted && semantic == old.semantic {
                         "retry"
                     } else {
@@ -218,6 +221,28 @@ impl Store {
 }
 
 impl Lease {
+    pub fn upstream_headers(&self) -> HeaderMap {
+        let id = self.session.to_string();
+        let mut headers = codex_api::build_session_headers(Some(id.clone()), Some(id));
+        if let Some(state) = self.pending.as_ref().and_then(|h| h.turn_state.as_ref()) {
+            headers.insert("x-codex-turn-state", state.clone());
+        }
+        headers
+    }
+
+    pub fn capture_state(&mut self, headers: &HeaderMap) {
+        if let Some(history) = &mut self.pending
+            && history.turn_state.is_none()
+            && let Some(value) = headers.get("x-codex-turn-state")
+            && !value.is_empty()
+            && value.len() <= 8192
+        {
+            let mut state = value.clone();
+            state.set_sensitive(true);
+            history.turn_state = Some(state);
+        }
+    }
+
     pub fn finish(&mut self, interrupted: bool) {
         let Some(mut next) = self.pending.take() else {
             return;

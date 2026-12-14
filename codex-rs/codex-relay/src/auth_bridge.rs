@@ -1,10 +1,15 @@
-use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
-use codex_api::{AuthError, AuthProvider};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore};
-use tokio::time::Instant;
+use anyhow::{Context, ensure};
+use axum::http::{HeaderValue, header::AUTHORIZATION};
+use codex_api::SharedAuthProvider;
+use codex_http_client::{CHATGPT_ACCOUNT_ID_HEADER, HttpClientFactory, OutboundProxyPolicy};
+use codex_login::{
+    AuthConfig, AuthCredentialsStoreMode, AuthManager, AuthRouteConfig, CodexAuth,
+    RefreshTokenError,
+};
+use codex_model_provider::auth_provider_from_auth;
+use codex_protocol::{auth::AuthMode, config_types::ForcedLoginMethod};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, time::Instant};
 
 use crate::config::Config;
 
@@ -19,27 +24,22 @@ pub async fn read_key(path: &Path) -> Option<HeaderValue> {
     Some(header)
 }
 
-// A request binds to an immutable generation, including while another request reloads.
 pub struct Snapshot {
-    pub header: HeaderValue,
-    pub version: u64,
-}
-impl AuthProvider for Snapshot {
-    fn add_auth_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
-        headers.insert(AUTHORIZATION, self.header.clone());
-        Ok(())
-    }
+    pub provider: SharedAuthProvider,
+    auth: CodexAuth,
+    revision: blake3::Hash,
 }
 
-struct State {
-    key: Arc<Snapshot>,
-    failed: Option<Instant>,
+struct Rejected {
+    revision: blake3::Hash,
+    retry_at: Option<Instant>,
 }
 
 pub struct Credentials {
-    state: Mutex<State>,
-    reload: Semaphore,
-    path: PathBuf,
+    manager: Arc<AuthManager>,
+    account: String,
+    user: Option<String>,
+    failed: Mutex<Option<Rejected>>,
     cooldown: Duration,
     access_hash: blake3::Hash,
 }
@@ -48,90 +48,133 @@ impl Credentials {
     pub async fn new(config: &Config) -> anyhow::Result<Self> {
         let access = read_key(&config.access)
             .await
-            .ok_or_else(|| anyhow::anyhow!("invalid relay key file"))?;
-        let header = read_key(&config.project)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("invalid project key file"))?;
-        anyhow::ensure!(access != header, "relay and project keys must differ");
-        Ok(Self {
-            reload: Semaphore::new(1),
-            state: Mutex::new(State {
-                key: Arc::new(Snapshot { header, version: 1 }),
-                failed: None,
-            }),
-            path: config.project.clone(),
+            .context("invalid relay key file")?;
+        ensure!(
+            !codex_login::is_workload_identity_selected(),
+            "ChatGPT OAuth login required"
+        );
+        let manager = AuthManager::shared_from_auth_config_with_auth_modes(
+            AuthConfig {
+                codex_home: config.codex_home.clone(),
+                auth_credentials_store_mode: AuthCredentialsStoreMode::File,
+                keyring_backend_kind: Default::default(),
+                forced_login_method: Some(ForcedLoginMethod::Chatgpt),
+                forced_chatgpt_workspace_id: None,
+                chatgpt_base_url: None,
+                managed_auth_policy: Default::default(),
+                auth_route_config: AuthRouteConfig::from_http_client_factory(
+                    HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+                ),
+            },
+            false,
+            vec![AuthMode::Chatgpt],
+        )
+        .await?;
+        let auth = manager
+            .auth_cached()
+            .context("ChatGPT OAuth login required")?;
+        let credentials = Self {
+            manager,
+            account: auth.get_account_id().context("ChatGPT account required")?,
+            user: auth.get_chatgpt_user_id(),
+            failed: Mutex::new(None),
             cooldown: config.cooldown,
             access_hash: blake3::hash(access.as_bytes()),
-        })
+        };
+        credentials
+            .snapshot(auth)
+            .context("invalid ChatGPT OAuth login")?;
+        Ok(credentials)
     }
+
     pub fn accepts(&self, value: &HeaderValue) -> bool {
         blake3::hash(value.as_bytes()) == self.access_hash
     }
-    pub async fn current(&self) -> Option<Arc<Snapshot>> {
-        let state = self.state.lock().await;
-        state.failed.is_none().then(|| state.key.clone())
-    }
-    async fn replacement(&self, key: &Snapshot) -> Option<Arc<Snapshot>> {
-        let header = read_key(&self.path).await?;
-        if self.accepts(&header) || header == key.header {
+
+    // Bind each attempt to the native credential that actually authorized it.
+    fn snapshot(&self, auth: CodexAuth) -> Option<Snapshot> {
+        if !matches!(auth, CodexAuth::Chatgpt(_))
+            || auth.get_account_id().as_deref() != Some(self.account.as_str())
+            || auth.get_chatgpt_user_id() != self.user
+        {
             return None;
         }
-        Some(Arc::new(Snapshot {
-            header,
-            version: key.version + 1,
-        }))
-    }
-    pub async fn rejected(&self, version: u64, retry: bool) -> Option<Arc<Snapshot>> {
-        // Only the first rejection of a generation reads the file. Readers never wait on disk I/O.
-        let _permit = self.reload.acquire().await.ok()?;
-        let current = self.current().await?;
-        if current.version != version {
-            return retry.then_some(current);
+        let provider = auth_provider_from_auth(&auth);
+        let headers = provider.to_auth_headers().ok()?;
+        let bearer = headers.get(AUTHORIZATION)?;
+        if bearer.as_bytes().len() <= b"Bearer ".len()
+            || self.accepts(bearer)
+            || headers.get(CHATGPT_ACCOUNT_ID_HEADER)?.is_empty()
+        {
+            return None;
         }
-        let replacement = if retry {
-            self.replacement(&current).await
-        } else {
-            None
-        };
-        let mut state = self.state.lock().await;
-        if let Some(new) = replacement {
-            state.key = new.clone();
-            println!(
-                "{}",
-                serde_json::json!({"event":"key_reloaded", "version":new.version})
-            );
-            return Some(new);
-        }
-        state.failed = Some(Instant::now());
-        None
+        Some(Snapshot {
+            provider,
+            auth,
+            revision: blake3::hash(bearer.as_bytes()),
+        })
     }
 
-    // A single background task probes a changed key. Readiness itself never sends API calls.
-    pub async fn recover(&self, client: &reqwest::Client, base: &str) {
-        let key = {
-            let state = self.state.lock().await;
-            if !state.failed.is_some_and(|t| t.elapsed() >= self.cooldown) {
-                return;
-            }
-            state.key.clone()
-        };
-        let Some(new) = self.replacement(&key).await else {
-            return;
-        };
-        let result = client
-            .get(format!("{}/models", base.trim_end_matches('/')))
-            .timeout(Duration::from_secs(10))
-            .header(AUTHORIZATION, new.header.clone())
-            .send()
-            .await;
-        let Ok(_permit) = self.reload.acquire().await else {
-            return;
-        };
-        let mut state = self.state.lock().await;
-        if state.key.version == key.version && result.is_ok_and(|r| r.status().is_success()) {
-            state.key = new;
-            state.failed = None;
+    // Reconcile logout or a new login on disk without making readiness send requests.
+    async fn load(&self, refresh: bool) -> Option<Snapshot> {
+        let mut failed = self.failed.lock().await;
+        self.manager.reload_with_cached_auth().await.ok()?;
+        let snapshot = self.snapshot(self.manager.auth_cached()?)?;
+        if failed.as_ref().is_some_and(|f| {
+            f.revision == snapshot.revision
+                && f.retry_at.is_none_or(|deadline| Instant::now() < deadline)
+        }) {
+            return None;
         }
+        *failed = None;
+        if refresh {
+            self.snapshot(self.manager.auth().await?)
+        } else {
+            Some(snapshot)
+        }
+    }
+
+    pub async fn ready(&self) -> bool {
+        self.load(false).await.is_some()
+    }
+
+    pub async fn current(&self) -> Option<Snapshot> {
+        self.load(true).await
+    }
+
+    pub async fn rejected(&self, sent: Snapshot, retry: bool) -> Option<Snapshot> {
+        let mut failed = self.failed.lock().await;
+        let current = self.snapshot(self.manager.auth_cached()?)?;
+        if failed
+            .as_ref()
+            .is_some_and(|f| f.revision == current.revision)
+        {
+            return None;
+        }
+        if sent.revision != current.revision {
+            return retry.then_some(current);
+        }
+        let mut retry_at = None;
+        if retry {
+            match self.manager.refresh_token_if_unchanged(&sent.auth).await {
+                Ok(()) => {
+                    let next = self.snapshot(self.manager.auth_cached()?)?;
+                    if next.revision != sent.revision {
+                        println!("{}", serde_json::json!({"event":"oauth_refreshed"}));
+                        return Some(next);
+                    }
+                }
+                Err(RefreshTokenError::Transient(_)) => {
+                    retry_at = Some(Instant::now() + self.cooldown)
+                }
+                Err(_) => {}
+            }
+        }
+        *failed = Some(Rejected {
+            revision: sent.revision,
+            retry_at,
+        });
+        None
     }
 }
 

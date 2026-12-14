@@ -1,6 +1,6 @@
 FROM ubuntu:24.04
 COPY codex-rs/target/release/codex-relay /usr/local/bin/codex-relay
-ENV LISTEN_ADDR=0.0.0.0:9000
+ENV LISTEN_ADDR=0.0.0.0:9000 CODEX_HOME=/data/codex
 USER 65532:65532
 EXPOSE 9000
 ENTRYPOINT ["/usr/local/bin/codex-relay"]

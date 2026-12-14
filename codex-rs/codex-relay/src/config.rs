@@ -3,9 +3,8 @@ use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
 pub struct Config {
     pub listen: SocketAddr,
-    pub base: String,
     pub access: PathBuf,
-    pub project: PathBuf,
+    pub codex_home: PathBuf,
     pub models: Vec<String>,
     pub blocked: Vec<String>,
     pub prefixes: Vec<String>,
@@ -48,23 +47,20 @@ fn list(key: &str) -> Vec<String> {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let base =
-            env::var("UPSTREAM_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
-        let url = reqwest::Url::parse(&base).context("invalid upstream URL")?;
-        let local = url
-            .host_str()
-            .is_some_and(|host| matches!(host, "127.0.0.1" | "[::1]"));
+        for key in [
+            "UPSTREAM_BASE_URL",
+            "UPSTREAM_API_KEY_FILE",
+            codex_login::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR,
+        ] {
+            ensure!(
+                env::var_os(key).is_none(),
+                "{key} is unsupported in ChatGPT OAuth mode"
+            );
+        }
+        let codex_home = PathBuf::from(env::var_os("CODEX_HOME").context("CODEX_HOME required")?);
         ensure!(
-            url.scheme() == "https" || (local && url.scheme() == "http"),
-            "HTTP requires a loopback upstream"
-        );
-        ensure!(
-            url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url.path().trim_end_matches('/') == "/v1",
-            "expected a /v1 base URL"
+            codex_home.is_absolute() && codex_home.is_dir(),
+            "CODEX_HOME must be an absolute directory"
         );
         let models = list("ALLOWED_MODELS");
         ensure!(!models.is_empty(), "ALLOWED_MODELS required");
@@ -72,12 +68,9 @@ impl Config {
             listen: env::var("LISTEN_ADDR")
                 .unwrap_or_else(|_| "127.0.0.1:9000".into())
                 .parse()?,
-            base,
+            codex_home,
             access: env::var("RELAY_ACCESS_TOKEN_FILE")
                 .context("RELAY_ACCESS_TOKEN_FILE required")?
-                .into(),
-            project: env::var("UPSTREAM_API_KEY_FILE")
-                .context("UPSTREAM_API_KEY_FILE required")?
                 .into(),
             models,
             blocked: list("BLOCKED_TERMS"),

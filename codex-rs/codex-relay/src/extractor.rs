@@ -126,11 +126,15 @@ impl RelayRequest {
             .as_ref()
             .is_none_or(|s| s.trim().is_empty())
         {
-            request.instructions = if has_instructions {
-                None
+            let default = if has_instructions {
+                "Follow the supplied instructions.".to_owned()
             } else {
-                config.instructions.clone()
+                config
+                    .instructions
+                    .clone()
+                    .unwrap_or_else(|| "You are a helpful coding assistant.".to_owned())
             };
+            request.instructions = Some(default);
         }
         if let Some(text) = &mut request.instructions {
             filter(text, config, true)?;
